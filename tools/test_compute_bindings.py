@@ -90,5 +90,5 @@ with tempfile.TemporaryDirectory() as d:
     (p / 'test.c').write_text(harness)
     subprocess.run(['xcrun', 'clang', '-O2', '-Wall', '-Werror', '-fsanitize=address,undefined',
                     '-fno-sanitize-recover=all', '-I' + str(root / 'plugin'),
-                    '-I', '/Users/klob0t/graphics-investigation/nm31-plugin-pluck/Vulkan-Headers/include', str(p / 'test.c'), '-o', str(p / 'test')], check=True)
+                    '-I', '/Users/klob0t/Hackintosh/graphics/investigation/nm31-plugin-pluck/Vulkan-Headers/include', str(p / 'test.c'), '-o', str(p / 'test')], check=True)
     subprocess.run([str(p / 'test')], check=True)

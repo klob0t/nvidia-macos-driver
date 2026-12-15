@@ -313,6 +313,9 @@ fn rewrite(ll: &str) -> Option<String> {
 }
 
 pub(crate) fn sink_pointer_phi_loads(ll: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(out) = crate::native::arrayinit_index::rewrite_opt(ll) {
+        return std::borrow::Cow::Owned(sink_pointer_phi_loads_owned(out));
+    }
     match rewrite(ll) {
         Some(out) => std::borrow::Cow::Owned(out),
         None => std::borrow::Cow::Borrowed(ll),
@@ -320,6 +323,7 @@ pub(crate) fn sink_pointer_phi_loads(ll: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn sink_pointer_phi_loads_owned(ll: String) -> String {
+    let ll = crate::native::arrayinit_index::lower_arrayinit_index(ll);
     match rewrite(&ll) {
         Some(out) => out,
         None => ll,

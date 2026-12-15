@@ -35,6 +35,7 @@ mod owned_cfg;
 mod parse;
 mod private_vector_word;
 mod psb;
+mod arrayinit_index;
 mod ptr_phi_load;
 mod ptr_table_offsets;
 mod psb_value_select;

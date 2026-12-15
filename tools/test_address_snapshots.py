@@ -150,7 +150,7 @@ with tempfile.TemporaryDirectory(prefix='nvmtl-address-snapshot-') as directory:
     work = pathlib.Path(directory)
     (work / 'test.c').write_text(fixture)
     subprocess.run(['xcrun', 'clang', '-O2', '-Werror', '-fsanitize=address,undefined',
-                    '-I' + str(root / 'plugin'), '-I' + os.environ.get('NVMTL_VULKAN_INC', '/Users/klob0t/graphics-investigation/nm31-plugin-pluck/Vulkan-Headers/include'),
+                    '-I' + str(root / 'plugin'), '-I' + os.environ.get('NVMTL_VULKAN_INC', '/Users/klob0t/Hackintosh/graphics/investigation/nm31-plugin-pluck/Vulkan-Headers/include'),
                     str(work / 'test.c'), '-o', str(work / 'test')], check=True)
     for incremental in ('1', '0'):
         subprocess.run([str(work / 'test')], check=True,

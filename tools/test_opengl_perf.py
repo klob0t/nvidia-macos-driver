@@ -306,7 +306,7 @@ int main(void) {
 
 with tempfile.TemporaryDirectory() as d:
     path = pathlib.Path(d)
-    includes = ['-I' + str(ROOT / 'plugin'), '-I' + os.environ.get('NVMTL_VULKAN_INC', '/Users/klob0t/graphics-investigation/nm31-plugin-pluck/Vulkan-Headers/include')]
+    includes = ['-I' + str(ROOT / 'plugin'), '-I' + os.environ.get('NVMTL_VULKAN_INC', '/Users/klob0t/Hackintosh/graphics/investigation/nm31-plugin-pluck/Vulkan-Headers/include')]
     for name, code, objc in [('descriptors', fixture + mask + cache + checks, False), ('resources', resources, True),
                              ('defaults', state, False), ('bias', bias_check, False)]:
         src = path / (name + ('.m' if objc else '.c'))
