@@ -2,6 +2,24 @@ use metal2vulkan::inline_and_forward_object_fields;
 use std::collections::HashSet;
 
 #[test]
+fn inline_preserves_splat_argument() {
+    let source = "\
+define internal <3 x float> @identity(<3 x float> %value) {
+entry:
+  %out = fadd <3 x float> %value, zeroinitializer
+  ret <3 x float> %out
+}
+define <3 x float> @main() {
+entry:
+  %result = call <3 x float> @identity(<3 x float> splat (float 1.000000e+00))
+  ret <3 x float> %result
+}
+";
+    let result = inline_and_forward_object_fields(source).expect("helper must inline");
+    assert!(result.contains("fadd <3 x float> splat (float 1.000000e+00), zeroinitializer"), "{result}");
+}
+
+#[test]
 fn named_helper_entry_is_the_branch_target() {
     let source = "\
 define internal float @pick(i32 %mode, float %a, float %b) {

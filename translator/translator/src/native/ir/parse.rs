@@ -256,6 +256,7 @@ impl LlModule {
             byte_addressed_raw_params: HashSet::default(),
             call_connected_raw_params: HashSet::default(),
             param_connected_raw_params: HashSet::default(),
+            scratch_family: None,
         };
         module.infer_metadata_buffer_pointees(kern, entry_name);
         module.infer_pointer_pointees();
@@ -267,6 +268,15 @@ impl LlModule {
         module.infer_call_connected_raw_buffer_params();
         module.propagate_raw_buffer_params();
         module.propagate_data_buffer_params();
+        if let Some(family) = scratch_family::analyze_scratch_family(&module) {
+            module.globals.push(LlGlobal {
+                name: family.global_name.clone(),
+                addrspace: 0,
+                ty: LlType::Array(Box::new(LlType::Int(8)), family.total_bytes),
+                initializer: None,
+            });
+            module.scratch_family = Some(family);
+        }
         Ok(module)
     }
 }

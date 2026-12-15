@@ -1522,7 +1522,7 @@ pub(in crate::native) fn lower_loop_exit_switches(blocks: &[BodyBlock]) -> Vec<B
 fn lower_switches(blocks: &[BodyBlock], force_loop_exit_ladders: bool) -> Vec<BodyBlock> {
     let normalized = normalize_switch_bypass_merges(blocks);
     let blocks = normalized.as_slice();
-    let switch_merges = infer_switch_merges(blocks);
+    let switch_merges = infer_switch_merges_bounded(blocks);
     let loop_exit_ladders = if force_loop_exit_ladders {
         loop_exit_switch_headers(blocks)
     } else {

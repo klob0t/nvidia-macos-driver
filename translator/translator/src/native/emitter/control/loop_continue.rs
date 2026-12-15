@@ -95,7 +95,53 @@ impl Emitter {
                     Ok(())
                 }
                 RetEmit::Value(tv) => {
-                    let id = self.value_id_in(&tv.value, &tv.ty, instructions)?;
+                    let is_scratch_ret = self
+                        .current_function
+                        .as_ref()
+                        .is_some_and(|f| {
+                            self.ir
+                                .scratch_family
+                                .as_ref()
+                                .is_some_and(|fam| fam.ret_offsets.contains(f))
+                        });
+                    let id = match &tv.value {
+                        LlValue::Local(name) => {
+                            let raw_opt = self.raw_offsets.get(name).cloned();
+                            let is_scratch = is_scratch_ret
+                                || raw_opt
+                                    .as_ref()
+                                    .is_some_and(|raw| self.raw_byte_array_root_len(raw).is_some())
+                                || self
+                                    .values
+                                    .get(name)
+                                    .is_some_and(|(_, ty)| ty == &LlType::Int(32));
+                            if is_scratch && matches!(tv.ty, LlType::Ptr(_)) {
+                                match raw_opt {
+                                    Some(raw) => self.emit_raw_byte_index(&raw, 0, instructions)?,
+                                    None => {
+                                        if self
+                                            .values
+                                            .get(name)
+                                            .is_some_and(|(_, ty)| ty == &LlType::Int(32))
+                                        {
+                                            self.value_id_in(&tv.value, &LlType::Int(32), instructions)?
+                                        } else {
+                                            self.const_uint(0)?
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.value_id_in(&tv.value, &tv.ty, instructions)?
+                            }
+                        }
+                        _ => {
+                            if is_scratch_ret && matches!(tv.ty, LlType::Ptr(_)) {
+                                self.const_uint(0)?
+                            } else {
+                                self.value_id_in(&tv.value, &tv.ty, instructions)?
+                            }
+                        }
+                    };
                     instructions.push(Self::inst(
                         Op::ReturnValue,
                         None,

@@ -186,6 +186,24 @@ fn a_sampler_array_past_the_sampler_indices_of_a_stage_fallbacks() {
 
 const TEXTURE_ENV: &str = include_str!("fixtures/gl/sampler_array_through_texture_env.ll");
 
+#[test]
+fn a_single_element_shadow_sampler_array_keeps_its_depth_compare_and_binding() {
+    let source = include_str!("fixtures/gl/single_shadow_array.ll");
+    let retry = inline_and_forward_object_fields(source).expect("shadow helper is inlined");
+    let spv = translate_native_no_retry(&retry, Stage::Fragment)
+        .expect("a one-element byval sampler array must translate");
+    let asm = disassemble(&spv).expect("disassemble");
+    let ops = operations(&asm);
+    let dref: Vec<&str> = ops.iter().filter_map(|(_, body)| {
+        body.strip_prefix("OpImageSampleDref")?.split_whitespace().nth(2).map(bare)
+    }).collect();
+    assert_eq!(dref.len(), 1, "the shadow lookup must not be folded away:\n{asm}");
+    let expected = metal2vulkan::reflect::sampler_resource_binding(0).expect("sampler band");
+    assert_eq!(sampler_binding_of(&asm, &ops, dref[0]), Some(expected),
+        "the lookup must read sampler zero:\n{asm}");
+    spirv_val(&spv);
+}
+
 /// The binding of the sampler variable an `OpSampledImage` combines, through its `OpLoad`.
 fn sampler_binding_of(asm: &str, ops: &[(&str, &str)], sampled_image: &str) -> Option<u32> {
     let mut it = operands_of(ops, sampled_image, "OpSampledImage ")?.split_whitespace();

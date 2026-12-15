@@ -205,6 +205,40 @@ impl Emitter {
                 Some(provenance),
             ) = (pointer_meta.as_ref(), pointer_provenance.as_ref())
             {
+                let root_name = self.values.iter().find_map(|(v_name, (id, _))| {
+                    (*id == provenance.root).then_some(v_name.as_str())
+                });
+                let root_raw = root_name.and_then(|rn| self.raw_offsets.get(rn).cloned());
+                let root_is_byte_array = root_raw.is_some()
+                    || root_name.is_some_and(|rn| {
+                        self.pointer_pointees.get(rn).is_some_and(crate::native::emitter::body::is_i8_array_type)
+                    });
+                if root_is_byte_array {
+                    let raw = if let Some(raw_base) = root_raw {
+                        if provenance.indices.is_empty() {
+                            raw_base
+                        } else {
+                            self.apply_raw_gep(raw_base, &provenance.source_ty, &provenance.indices)?
+                        }
+                    } else if let Some(rn) = root_name {
+                        let base = RawBufferOffset::root(rn.to_string(), 0);
+                        if provenance.indices.is_empty() {
+                            base
+                        } else {
+                            self.apply_raw_gep(base, &provenance.source_ty, &provenance.indices)?
+                        }
+                    } else {
+                        return Err(format!("cannot determine raw buffer offset for select {name}"));
+                    };
+                    self.raw_offsets.insert(name.clone(), raw);
+                    let LlType::Ptr(addrspace) = result_ty else {
+                        return Err(format!("expected pointer result type for select {name}"));
+                    };
+                    self.define_unmodeled_pointer_value(&name, addrspace, pointee)?;
+                    self.record_pointer_meta(name.clone(), meta.clone());
+                    return Ok(());
+                }
+
                 let result_type = self.ptr_type_id(*storage, pointee)?;
                 let result = self.result_id(&name, &result_ty)?;
                 let op = pointer_arithmetic_access_chain_op_for_storage(

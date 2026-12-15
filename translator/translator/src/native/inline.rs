@@ -458,6 +458,9 @@ fn parse_call_args(args_str: &str) -> Option<Vec<String>> {
 fn arg_value_token(chunk: &str) -> Option<String> {
     let toks = super::lex::split_top_level_whitespace(chunk);
     let last = *toks.last()?;
+    if toks.len() >= 2 && toks[toks.len() - 2] == "splat" && last.starts_with('(') {
+        return Some(format!("splat {last}"));
+    }
     if last.starts_with('%') {
         return Some(last.to_string());
     }
@@ -1162,6 +1165,7 @@ fn inline_one(
 
     let mut new_body: Vec<String> = Vec::with_capacity(body.len() + renamed.len() + 4);
     new_body.extend(before);
+    let before_len = new_body.len();
     let call_indent = leading_ws(&body[idx]);
     new_body.push(format!("{call_indent}br label %{entry_target}"));
     new_body.extend(renamed);
@@ -1176,6 +1180,12 @@ fn inline_one(
             let mut return_value = HashMap::default();
             return_value.insert(result.clone(), non_void[0].0.clone());
             for line in &mut after_relabeled {
+                *line = rename_line(line, &return_value, &HashMap::default());
+            }
+            // Local research fix (2026-11-12, Blender EEVEE film_frag): a use of the call's result can sit in a block that
+            // is laid out BEFORE the call (the loop-exit block of a loop whose body holds the call); it was left naming
+            // the removed call ("unknown SSA value"). Rename in the earlier lines too.
+            for line in &mut new_body[..before_len] {
                 *line = rename_line(line, &return_value, &HashMap::default());
             }
         } else {

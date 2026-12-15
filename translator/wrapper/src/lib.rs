@@ -211,19 +211,79 @@ fn translate_one_here(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
     metal2vulkan::with_parse_cache(|| translate_with_pointer_retry(ll, |ll| translate_one_as_written(ll, st)))
 }
 
+// Cheap text test for the shape described at the Ok arm of translate_with_pointer_retry: a helper left as a call, and a
+// buffer-space address derived by getelementptr stored into a local (address space 0) slot.
+fn may_lose_object_field_buffers(ll: &str) -> bool {
+    if !ll.contains("\ndefine internal ") { return false; }
+    let mut buffer_geps = std::collections::HashSet::new();
+    for line in ll.lines() {
+        let t = line.trim_start();
+        if let Some((name, rest)) = t.split_once(" = getelementptr ") {
+            if rest.contains("ptr addrspace(") { buffer_geps.insert(name); }
+        } else if let Some(rest) = t.strip_prefix("store ptr addrspace(") {
+            // store ptr addrspace(N) %value, ptr %slot, ...
+            let mut parts = rest.splitn(2, ") ");
+            let _ = parts.next();
+            if let Some(after) = parts.next() {
+                let value = after.split(',').next().unwrap_or("").trim();
+                let slot_is_local = after.split(", ").nth(1).is_some_and(|s| s.starts_with("ptr %"));
+                if slot_is_local && buffer_geps.contains(value) { return true; }
+            }
+        }
+    }
+    false
+}
+
+// Number of OpDecorate ... Binding instructions in a SPIR-V binary (one per bound resource variable).
+fn binding_decorations(spv: &[u8]) -> usize {
+    let word = |i: usize| spv.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (mut i, mut n) = (5usize, 0usize);
+    while let Some(head) = word(i) {
+        let (count, opcode) = ((head >> 16) as usize, head & 0xffff);
+        if count == 0 { break; }
+        if opcode == 71 && word(i + 2) == Some(33) { n += 1; }
+        i += count;
+    }
+    n
+}
+
 // Keep the same translation options on both attempts. In particular, the
 // sampler-specialized path must retain pixel coordinates and A8 outputs.
 fn translate_with_pointer_retry(
     ll: &str, translate: impl Fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
     match translate(ll) {
-        Ok(v) => Ok(v),
+        // Local research fix (2026-11-11, Blender draw manager): a kernel whose entry stores addresses INSIDE a buffer
+        // (getelementptr of a buffer argument, e.g. Blender's push-constant block members) into a local object that a
+        // helper left as a call reads back translates "successfully" as written, but those reads come out as zero
+        // constants and the buffer disappears from the module. draw_command_generate then emits no draw commands.
+        // When the same module with helpers inlined and fields forwarded binds MORE buffers, the as-written result
+        // dropped a buffer: prefer the inlined one. NVMTL_NO_LOST_BUFFER_RETRY=1 restores the old behaviour.
+        Ok(v) => {
+            if may_lose_object_field_buffers(ll) && std::env::var_os("NVMTL_NO_LOST_BUFFER_RETRY").is_none() {
+                if let Some(inlined) = metal2vulkan::inline_and_forward_object_fields(ll) {
+                    if let Ok(v2) = translate(&inlined) {
+                        if binding_decorations(&v2) > binding_decorations(&v) { return Ok(v2); }
+                    }
+                }
+            }
+            Ok(v)
+        }
+        // A copy inside a helper can need the entry point's buffer provenance.
+        // Retry only after inlining; never discard an unresolved memory copy.
+        Err(e) if e.starts_with("unresolved external shader function: llvm.memcpy.") => {
+            let Some(inlined) = metal2vulkan::inline_and_forward_object_fields(ll) else { return Err(e) };
+            translate(&inlined).map_err(|retry| format!("{e}; retry with helpers inlined: {retry}"))
+        }
         // A future loop-edge pointer load can refer to the same immutable local
         // object field as an earlier load. Before scalar replacement its source
         // is not yet emitted, so pointer-phi construction cannot recover that
         // identity. Inline the helpers and forward only fields whose sole store
         // dominates the reads and whose complete address-use graph is known.
+        // Local research fix (2026-11-12, Blender EEVEE raytracing_denoise_bilateral): a vector constant built from
+        // a helper's splat translates once the helpers are inlined; as written it fails with this message.
         Err(e) if e.contains("pointer merge storage mismatch")
+            || e.contains("owned ConstantComposite constituents do not match its result type")
             || (e.contains("pointer phi") && e.contains("differing structural sources")) =>
         {
             let Some(inlined) = metal2vulkan::inline_and_forward_object_fields(ll) else { return Err(e) };
@@ -810,6 +870,7 @@ pub extern "C" fn nvmtl_reflect_fc(
 }) }
 
 mod buffer_addresses;
+mod storage_offset;
 mod wide_loads;
 mod align_guard;
 mod table_ubo;
@@ -1437,5 +1498,30 @@ mod ffi_guard_tests {
             assert!(rc == 0 || rc == -1, "translate returned {rc}");
             if rc == 0 { nvmtl_translate_free(out, len); }
         }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/staging_alloca_tests.rs"]
+mod staging_alloca_tests;
+
+#[no_mangle]
+pub unsafe extern "C" fn nvmtl_rebase_storage16(
+    data: *const u8, len: usize, out: *mut *mut u8, out_len: *mut usize, mask: *mut u32,
+) -> i32 {
+    if data.is_null() || out.is_null() || out_len.is_null() || mask.is_null() {
+        return -1;
+    }
+    match storage_offset::rebase(std::slice::from_raw_parts(data, len)) {
+        Ok(Some((res, bindings))) => {
+            let mut bytes = res.into_boxed_slice();
+            *out = bytes.as_mut_ptr();
+            *out_len = bytes.len();
+            *mask = bindings;
+            std::mem::forget(bytes);
+            0
+        }
+        Ok(None) => 1,
+        Err(_) => -1,
     }
 }

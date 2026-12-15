@@ -124,9 +124,13 @@ impl Emitter {
                 let pointee = gep_pointee(&parsed_source_ty, &gep.indices)?;
                 self.pointer_pointees
                     .insert(name.to_string(), pointee.clone());
-                if !self.pointer_phi_values.is_empty() {
+                // Local research fix (2026-11-12, Cycles init_from_camera): a GEP off a raw buffer pointer is passed to a
+                // helper call later, which needs its nullness; record it whether or not the function has pointer phis.
+                {
                     let is_null = self.const_bool(false)?;
                     self.record_pointer_nullness(name.to_string(), is_null);
+                }
+                if !self.pointer_phi_values.is_empty() {
                     self.materialize_raw_byte_index(name, &raw, true, instructions)?;
                     if self.raw_pointer_word_aligned(&raw) {
                         self.materialize_raw_word_index(name, &raw, true, instructions)?;
@@ -496,6 +500,31 @@ impl Emitter {
                 },
             );
             return Ok(Some(result));
+        }
+        let base_raw = match &gep.base.value {
+            LlValue::Local(base_name) => self.raw_offsets.get(base_name).cloned(),
+            _ => None,
+        };
+        if let Some(base_raw) = base_raw {
+            if self.raw_byte_array_root_len(&base_raw).is_some() {
+                let raw = self.apply_raw_gep(base_raw, &source_ty, &indices)?;
+                let result = self.result_id(name, &LlType::Ptr(addrspace))?;
+                self.emit_private_zero_pointer_value_at(
+                    result,
+                    &pointee,
+                    &format!("scratch_family_gep name={name}"),
+                )?;
+                self.pointer_storage
+                    .insert(name.to_string(), StorageClass::Private);
+                self.pointer_pointees.insert(name.to_string(), pointee);
+                self.raw_offsets.insert(name.to_string(), raw);
+                self.unmodeled_pointers.insert(name.to_string());
+                if !self.pointer_phi_values.is_empty() {
+                    let is_null = self.const_bool(false)?;
+                    self.record_pointer_nullness(name.to_string(), is_null);
+                }
+                return Ok(Some(result));
+            }
         }
         if let Some(raw) = self.byte_array_reinterpret_raw_gep(
             &gep.base.value,

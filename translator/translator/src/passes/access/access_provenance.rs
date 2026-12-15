@@ -761,6 +761,22 @@ pub(in crate::passes) fn access_index_u32(ctx: &Ctx, operand: &Operand) -> Optio
 }
 
 pub(in crate::passes) fn const_u32(ctx: &Ctx, id: Word) -> Option<u32> {
+    if let Some((map, base_globals_len, base_new_len)) = &ctx.phase_const_u32 {
+        if let Some(&value) = map.get(&id) {
+            return Some(value);
+        }
+        let g_start = (*base_globals_len).min(ctx.module.types_global_values.len());
+        let n_start = (*base_new_len).min(ctx.new_globals.len());
+        return ctx.module.types_global_values[g_start..]
+            .iter()
+            .chain(ctx.new_globals[n_start..].iter())
+            .find(|inst| inst.class.opcode == Op::Constant && inst.result_id == Some(id))
+            .and_then(|inst| match inst.operands.first() {
+                Some(Operand::LiteralBit32(value)) => Some(*value),
+                Some(Operand::LiteralBit64(value)) => u32::try_from(*value).ok(),
+                _ => None,
+            });
+    }
     ctx.module
         .types_global_values
         .iter()

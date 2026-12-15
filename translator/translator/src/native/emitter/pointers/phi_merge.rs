@@ -643,8 +643,13 @@ impl Emitter {
         {
             self.emit_pointer_nullness_phi(name, incoming, result_ty, instructions)?;
         }
+        let storage = if self.raw_byte_array_root_len(&template).is_some() {
+            StorageClass::Private
+        } else {
+            llvm_pointer_storage(*addrspace)?
+        };
         self.pointer_storage
-            .insert(name.to_string(), llvm_pointer_storage(*addrspace)?);
+            .insert(name.to_string(), storage);
         self.pointer_pointees
             .insert(name.to_string(), raw_buffer_block_type());
         self.raw_offsets.insert(
@@ -786,8 +791,40 @@ impl Emitter {
                     .is_some()
             });
         let forward_index_ty = (template.indices.len() == 1).then(|| &template.indices[0].ty);
+        let null_provenance = {
+            let mut selected_ty = template.source_ty.clone();
+            let mut indices = Vec::with_capacity(template.indices.len());
+            for (position, template_index) in template.indices.iter().enumerate() {
+                let is_structural = structural_pointer_index(
+                    position,
+                    &mut selected_ty,
+                    template_index,
+                    first_index_is_pointer_arithmetic,
+                ) == Some(true);
+                if is_structural {
+                    indices.push(template_index.clone());
+                } else {
+                    indices.push(TypedValue {
+                        ty: template_index.ty.clone(),
+                        value: LlValue::Zero,
+                    });
+                }
+            }
+            GepProvenance {
+                root: template.root,
+                addrspace: template.addrspace,
+                source_ty: template.source_ty.clone(),
+                indices,
+                root_indices: template.root_indices.clone(),
+                root_is_indexed_container: template.root_is_indexed_container,
+            }
+        };
         let mut provenances = vec![None; incoming.len()];
         for (position, (value, _)) in incoming.iter().enumerate() {
+            if matches!(value, LlValue::Zero) {
+                provenances[position] = Some(null_provenance.clone());
+                continue;
+            }
             let LlValue::Local(value_name) = value else {
                 continue;
             };
@@ -836,6 +873,8 @@ impl Emitter {
         for ((value, label), preflight) in incoming.iter().zip(provenances) {
             let provenance = if let Some(provenance) = preflight {
                 provenance
+            } else if matches!(value, LlValue::Zero) {
+                null_provenance.clone()
             } else if let Some(provenance) =
                 self.provenance_for_pointer_value(value, Some(&template), forward_index_ty)?
             {

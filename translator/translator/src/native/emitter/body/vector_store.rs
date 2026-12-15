@@ -1114,7 +1114,17 @@ impl Emitter {
                 (LlType::Vector(v_elem, v_lanes), LlType::Vector(r_elem, r_lanes))
                     if types_compatible(v_elem, r_elem) && r_lanes > v_lanes
             );
-        if !direct && !bitcast && !widen {
+        // Local research fix (2026-11-12, Cycles init_from_camera): loading a float3 from the first float4 member of
+        // a struct/array (Metal float3 lives in 16 bytes) is a narrowing load of that member.
+        let narrow = !direct
+            && !bitcast
+            && !widen
+            && matches!(
+                (&vector_ty, result_ty),
+                (LlType::Vector(v_elem, v_lanes), LlType::Vector(r_elem, r_lanes))
+                    if types_compatible(v_elem, r_elem) && r_lanes < v_lanes
+            );
+        if !direct && !bitcast && !widen && !narrow {
             return Ok(false);
         }
 
@@ -1141,6 +1151,15 @@ impl Emitter {
 
         if widen {
             return self.emit_widening_vector_load(
+                result,
+                &vector_ty,
+                result_ty,
+                vector_ptr,
+                instructions,
+            );
+        }
+        if narrow {
+            return self.emit_narrowing_vector_load(
                 result,
                 &vector_ty,
                 result_ty,

@@ -1340,7 +1340,8 @@ fn split_inlined_selection_merge_with_backward_merge_inserts_after_construct() {
         ],
     };
     let mut ctx = Ctx::new(module_with(vec![function]));
-    split_inlined_selection_merge(&mut ctx, 0, header_label, merge_label);
+    let mut result_types = collect_result_types(&ctx);
+    split_inlined_selection_merge(&mut ctx, 0, header_label, merge_label, &mut result_types);
 
     let blocks = &ctx.module.functions[0].blocks;
     let label_positions = blocks
@@ -1564,11 +1565,17 @@ fn byte_view_reinterpret_recognized_and_reassembled_little_endian() {
     ];
 
     let mut ctx = Ctx::new(module);
-    let result_types = collect_result_types(&ctx);
+    let definitions = InlineDefinitions::new(&ctx);
     let mut remap: HashMap<Word, Word> = HashMap::default();
     remap.insert(helper_param, arr);
     let callee = ctx.module.functions[1].clone();
-    let plan = plan_byte_view_reinterprets(&ctx, &callee, &remap, &result_types);
+    let plan = plan_byte_view_reinterprets(
+        &ctx,
+        &callee,
+        &remap,
+        &definitions.result_types,
+        &definitions.globals,
+    );
     let bv = plan.get(&chain).expect("byte-view reinterpret recognized");
     assert_eq!(bv.arg, arr, "byte reassembly roots at the caller array");
     assert_eq!(bv.offset, 4, "second nested uint sits at byte offset 4");
