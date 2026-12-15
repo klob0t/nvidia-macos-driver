@@ -7,17 +7,19 @@ use spirv::{Op, StorageClass, Word};
 
 use super::super::{air_names, type_def_of, value_result_type, Ctx};
 
-pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
+pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, _entry_idx: usize) {
     if ctx.image_array_vars.is_empty() && ctx.emit_sidecar.device_handle_heap_loads.is_empty() {
         return;
     }
     let names = air_names(&ctx.module);
 
     let mut defs: HashMap<Word, Instruction> = HashMap::default();
-    for blk in &ctx.module.functions[entry_idx].blocks {
-        for inst in &blk.instructions {
-            if let Some(rid) = inst.result_id {
-                defs.insert(rid, inst.clone());
+    for func in &ctx.module.functions {
+        for blk in &func.blocks {
+            for inst in &blk.instructions {
+                if let Some(rid) = inst.result_id {
+                    defs.insert(rid, inst.clone());
+                }
             }
         }
     }
@@ -110,57 +112,59 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
         .map(|fact| (fact.id, fact.slot))
         .collect();
     let mut device_candidates: Vec<(Word, Word, String)> = Vec::new();
-    for blk in &ctx.module.functions[entry_idx].blocks {
-        for inst in &blk.instructions {
-            if inst.class.opcode != Op::FunctionCall {
-                continue;
-            }
-            let Some(Operand::IdRef(callee)) = inst.operands.first() else {
-                continue;
-            };
-            let Some(name) = names.get(callee) else {
-                continue;
-            };
-            if !is_texture_intrinsic(name) {
-                continue;
-            }
-            let Some(Operand::IdRef(handle)) = inst.operands.get(1) else {
-                continue;
-            };
-            if let Some(&slot) = device_texture_slots.get(handle) {
-                device_candidates.push((*handle, slot, name.to_string()));
-                seen.insert(*handle);
-                continue;
-            }
-            if !seen.insert(*handle) {
-                continue;
-            }
-            if let Some(&(arrayvar, idx)) = dynamic_handles.get(handle) {
-                if handles.insert(*handle, (arrayvar, idx)).is_none() {
-                    handle_order.push(*handle);
+    for func in &ctx.module.functions {
+        for blk in &func.blocks {
+            for inst in &blk.instructions {
+                if inst.class.opcode != Op::FunctionCall {
+                    continue;
                 }
-                continue;
-            }
-            if let Some(&(arrayvar, idx)) = fixed_handles.get(handle) {
-                if handles.insert(*handle, (arrayvar, idx)).is_none() {
-                    handle_order.push(*handle);
+                let Some(Operand::IdRef(callee)) = inst.operands.first() else {
+                    continue;
+                };
+                let Some(name) = names.get(callee) else {
+                    continue;
+                };
+                if !is_texture_intrinsic(name) {
+                    continue;
                 }
-                continue;
+                let Some(Operand::IdRef(handle)) = inst.operands.get(1) else {
+                    continue;
+                };
+                if let Some(&slot) = device_texture_slots.get(handle) {
+                    device_candidates.push((*handle, slot, name.to_string()));
+                    seen.insert(*handle);
+                    continue;
+                }
+                if !seen.insert(*handle) {
+                    continue;
+                }
+                if let Some(&(arrayvar, idx)) = dynamic_handles.get(handle) {
+                    if handles.insert(*handle, (arrayvar, idx)).is_none() {
+                        handle_order.push(*handle);
+                    }
+                    continue;
+                }
+                if let Some(&(arrayvar, idx)) = fixed_handles.get(handle) {
+                    if handles.insert(*handle, (arrayvar, idx)).is_none() {
+                        handle_order.push(*handle);
+                    }
+                    continue;
+                }
+                if let Some((arrayvar, selector, entries)) = local_table_handles.get(handle).cloned() {
+                    table_candidates.push((*handle, arrayvar, selector, entries));
+                    continue;
+                }
+                let Some(load) = defs.get(handle) else {
+                    continue;
+                };
+                if load.class.opcode != Op::Load {
+                    continue;
+                }
+                let Some(Operand::IdRef(ptr)) = load.operands.first() else {
+                    continue;
+                };
+                candidates.push((*handle, *ptr));
             }
-            if let Some((arrayvar, selector, entries)) = local_table_handles.get(handle).cloned() {
-                table_candidates.push((*handle, arrayvar, selector, entries));
-                continue;
-            }
-            let Some(load) = defs.get(handle) else {
-                continue;
-            };
-            if load.class.opcode != Op::Load {
-                continue;
-            }
-            let Some(Operand::IdRef(ptr)) = load.operands.first() else {
-                continue;
-            };
-            candidates.push((*handle, *ptr));
         }
     }
     for (handle, ptr) in candidates {
@@ -298,27 +302,29 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
 
     // chain, load, image, and the handle the three came from: the handle names the prelude that computes the
     // heap index, and without it the chain references an index no instruction defines.
-    let mut placeholder_uses: HashMap<(usize, usize), (Instruction, Instruction, Word, Word)> =
+    let mut placeholder_uses: HashMap<(usize, usize, usize), (Instruction, Instruction, Word, Word)> =
         HashMap::default();
     let mut placeholder_specs = Vec::new();
-    for (block_idx, block) in ctx.module.functions[entry_idx].blocks.iter().enumerate() {
-        for (inst_idx, inst) in block.instructions.iter().enumerate() {
-            if inst.class.opcode != Op::FunctionCall {
-                continue;
+    for (func_idx, func) in ctx.module.functions.iter().enumerate() {
+        for (block_idx, block) in func.blocks.iter().enumerate() {
+            for (inst_idx, inst) in block.instructions.iter().enumerate() {
+                if inst.class.opcode != Op::FunctionCall {
+                    continue;
+                }
+                let Some(Operand::IdRef(handle)) = inst.operands.get(1) else {
+                    continue;
+                };
+                let Some(&(arrayvar, idx)) = handles.get(handle) else {
+                    continue;
+                };
+                if defs.contains_key(handle) {
+                    continue;
+                }
+                placeholder_specs.push((func_idx, block_idx, inst_idx, arrayvar, idx, *handle));
             }
-            let Some(Operand::IdRef(handle)) = inst.operands.get(1) else {
-                continue;
-            };
-            let Some(&(arrayvar, idx)) = handles.get(handle) else {
-                continue;
-            };
-            if defs.contains_key(handle) {
-                continue;
-            }
-            placeholder_specs.push((block_idx, inst_idx, arrayvar, idx, *handle));
         }
     }
-    for (block_idx, inst_idx, arrayvar, idx, handle) in placeholder_specs {
+    for (func_idx, block_idx, inst_idx, arrayvar, idx, handle) in placeholder_specs {
         let &(image_ty, dim, comp, multisampled) = ctx.image_array_vars.get(&arrayvar).unwrap();
         let ptr_image = ctx.ty_ptr(StorageClass::UniformConstant, image_ty);
         let pointer = ctx.module.fresh_id();
@@ -348,51 +354,52 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
                 ctx.register_runtime_storage_image_value(image, metal_index, Some(state));
             }
         }
-        placeholder_uses.insert((block_idx, inst_idx), (chain, load, image, handle));
+        placeholder_uses.insert((func_idx, block_idx, inst_idx), (chain, load, image, handle));
     }
 
-    let func = &mut ctx.module.functions[entry_idx];
-    for (block_idx, blk) in func.blocks.iter_mut().enumerate() {
-        let mut rebuilt: Vec<Instruction> =
-            Vec::with_capacity(blk.instructions.len() + handles.len());
-        for (inst_idx, inst) in blk.instructions.clone().into_iter().enumerate() {
-            if let Some((chain, load, image, handle)) =
-                placeholder_uses.remove(&(block_idx, inst_idx))
-            {
-                // The index this chain reads is defined by the handle's prelude. The other path below already
-                // emits it; this one did not, so a ray-tracing hit shader's bindless texture - a handle with no
-                // defining instruction of its own in the entry - built a chain on an undefined id and the whole
-                // module was refused as invalid.
-                if let Some(prelude) = handle_preludes.remove(&handle) {
-                    rebuilt.extend(prelude);
-                }
-                rebuilt.push(chain);
-                rebuilt.push(load);
-                let mut call = inst;
-                call.operands[1] = Operand::IdRef(image);
-                rebuilt.push(call);
-                continue;
-            }
-            if let Some(handle) = inst.result_id {
-                if let (Some(chain), Some(&(image_ty, p))) = (
-                    new_access_chains.get(&handle),
-                    retyped_load_ptr.get(&handle),
-                ) {
+    for (func_idx, func) in ctx.module.functions.iter_mut().enumerate() {
+        for (block_idx, blk) in func.blocks.iter_mut().enumerate() {
+            let mut rebuilt: Vec<Instruction> =
+                Vec::with_capacity(blk.instructions.len() + handles.len());
+            for (inst_idx, inst) in blk.instructions.clone().into_iter().enumerate() {
+                if let Some((chain, load, image, handle)) =
+                    placeholder_uses.remove(&(func_idx, block_idx, inst_idx))
+                {
+                    // The index this chain reads is defined by the handle's prelude. The other path below already
+                    // emits it; this one did not, so a ray-tracing hit shader's bindless texture - a handle with no
+                    // defining instruction of its own in the entry - built a chain on an undefined id and the whole
+                    // module was refused as invalid.
                     if let Some(prelude) = handle_preludes.remove(&handle) {
                         rebuilt.extend(prelude);
                     }
-                    rebuilt.push(chain.clone());
-                    let mut load = inst;
-                    load.class.opcode = Op::Load;
-                    load.result_type = Some(image_ty);
-                    load.operands = vec![Operand::IdRef(p)];
+                    rebuilt.push(chain);
                     rebuilt.push(load);
+                    let mut call = inst;
+                    call.operands[1] = Operand::IdRef(image);
+                    rebuilt.push(call);
                     continue;
                 }
+                if let Some(handle) = inst.result_id {
+                    if let (Some(chain), Some(&(image_ty, p))) = (
+                        new_access_chains.get(&handle),
+                        retyped_load_ptr.get(&handle),
+                    ) {
+                        if let Some(prelude) = handle_preludes.remove(&handle) {
+                            rebuilt.extend(prelude);
+                        }
+                        rebuilt.push(chain.clone());
+                        let mut load = inst;
+                        load.class.opcode = Op::Load;
+                        load.result_type = Some(image_ty);
+                        load.operands = vec![Operand::IdRef(p)];
+                        rebuilt.push(load);
+                        continue;
+                    }
+                }
+                rebuilt.push(inst);
             }
-            rebuilt.push(inst);
+            blk.instructions = rebuilt;
         }
-        blk.instructions = rebuilt;
     }
     ctx.emit_sidecar
         .local_pointer_dynamic_field_loads
@@ -406,7 +413,9 @@ pub(crate) fn materialize_texture_array_loads(ctx: &mut Ctx, entry_idx: usize) {
         .device_handle_heap_loads
         .retain(|fact| !handles.contains_key(&fact.id));
 
-    retire_dead_pointer_projections(ctx, entry_idx, dead_roots.iter().copied());
+    for func_idx in 0..ctx.module.functions.len() {
+        retire_dead_pointer_projections(ctx, func_idx, dead_roots.iter().copied());
+    }
 }
 
 /// Element `i` of a sampled `array<texture, N>` entry parameter reads the texture bound at Metal index

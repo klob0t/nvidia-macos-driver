@@ -137,7 +137,16 @@ impl Emitter {
             LlType::Struct(fields) => {
                 let mut operands = Vec::with_capacity(fields.len());
                 for field in fields {
-                    operands.push(Operand::IdRef(self.type_id(field)?));
+                    let field_id = self.type_id(field)?;
+                    if matches!(Self::storage_type(&self.resolve_type(field)?), LlType::Struct(_)) {
+                        self.nested_struct_ids.insert(field_id);
+                        self.module.annotations.retain(|instruction| {
+                            !(instruction.class.opcode == Op::Decorate
+                                && instruction.operands.first() == Some(&Operand::IdRef(field_id))
+                                && instruction.operands.get(1) == Some(&Operand::Decoration(spirv::Decoration::Block)))
+                        });
+                    }
+                    operands.push(Operand::IdRef(field_id));
                 }
                 Self::inst(Op::TypeStruct, None, Some(id), operands)
             }
@@ -233,6 +242,7 @@ impl Emitter {
         match &ty {
             LlType::Struct(fields) => {
                 if root
+                    && !self.nested_struct_ids.contains(&type_id)
                     && !has_decoration(&self.module.annotations, type_id, spirv::Decoration::Block)
                 {
                     self.module.annotations.push(Self::inst(
@@ -271,6 +281,14 @@ impl Emitter {
                         ));
                     }
                     let field_id = self.type_id(field)?;
+                    if matches!(Self::storage_type(&self.resolve_type(field)?), LlType::Struct(_)) {
+                        self.nested_struct_ids.insert(field_id);
+                        self.module.annotations.retain(|instruction| {
+                            !(instruction.class.opcode == Op::Decorate
+                                && instruction.operands.first() == Some(&Operand::IdRef(field_id))
+                                && instruction.operands.get(1) == Some(&Operand::Decoration(spirv::Decoration::Block)))
+                        });
+                    }
                     self.ensure_physical_storage_layout(field, field_id, false)?;
                     offset += size;
                 }

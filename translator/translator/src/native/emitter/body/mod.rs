@@ -193,7 +193,7 @@ fn is_i32_pair_struct(ty: &LlType) -> bool {
     )
 }
 
-fn is_i8_array_type(ty: &LlType) -> bool {
+pub(in crate::native::emitter) fn is_i8_array_type(ty: &LlType) -> bool {
     matches!(ty, LlType::Array(elem, _) if elem.as_ref() == &LlType::Int(8))
 }
 

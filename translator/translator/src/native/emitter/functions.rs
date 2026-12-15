@@ -77,23 +77,23 @@ fn bda_forward_address_values(
             TirOpcode::GetElementPtr => inst
                 .gep()
                 .as_ref()
-                .is_some_and(|gep| matches!(gep.base.ty, LlType::Ptr(1))),
+                .is_some_and(|gep| matches!(gep.base.ty, LlType::Ptr(1 | 2))),
             TirOpcode::Bitcast => inst.bitcast().is_some_and(|(_, destination)| {
                 matches!(
                     crate::native::parse::parse_type(destination),
-                    Ok(LlType::Ptr(1))
+                    Ok(LlType::Ptr(1 | 2))
                 )
             }),
             TirOpcode::Phi => inst
                 .phi_incoming()
                 .as_ref()
-                .is_some_and(|(ty, _)| matches!(ty, LlType::Ptr(1))),
+                .is_some_and(|(ty, _)| matches!(ty, LlType::Ptr(1 | 2))),
             TirOpcode::Select => {
                 inst.select_arms()
                     .as_deref()
                     .is_some_and(|(true_value, false_value)| {
-                        matches!(true_value.ty, LlType::Ptr(1))
-                            && matches!(false_value.ty, LlType::Ptr(1))
+                        matches!(true_value.ty, LlType::Ptr(1 | 2))
+                            && matches!(false_value.ty, LlType::Ptr(1 | 2))
                     })
             }
             TirOpcode::Freeze | TirOpcode::Metal2VulkanInlineParameter => inst
@@ -105,7 +105,7 @@ fn bda_forward_address_values(
                 .load()
                 .as_deref()
                 .is_some_and(|load| matches!(load.result_ty, LlType::Ptr(1 | 2))),
-            _ => matches!(inst.result_ty, Some(LlType::Ptr(1))),
+            _ => matches!(inst.result_ty, Some(LlType::Ptr(1 | 2))),
         };
         if !result_is_device_pointer {
             continue;
@@ -368,6 +368,7 @@ pub(in crate::native) fn opaque_resource_pointer_values_by_function(
 impl Emitter {
     pub(super) fn emit_function(&mut self, f: &LlFunction) -> Result<(), String> {
         let _plan_cache = crate::native::cfg::PlanCacheScope::enter();
+        self.current_function = Some(f.name.clone());
         self.values.clear();
         self.loop_controls = f.loop_controls.clone();
         self.fast_float_products.clear();
@@ -540,7 +541,16 @@ impl Emitter {
             .filter(|(function, _)| function == &f.name)
             .map(|(_, name)| name.clone())
             .collect();
-        let ret_ty = self.resolve_type(&f.ret)?;
+        let is_scratch_ret = self
+            .ir
+            .scratch_family
+            .as_ref()
+            .is_some_and(|fam| fam.ret_offsets.contains(&f.name));
+        let ret_ty = if is_scratch_ret {
+            LlType::Int(32)
+        } else {
+            self.resolve_type(&f.ret)?
+        };
         let ret_id = self.type_id(&ret_ty)?;
         let param_types: Vec<Word> = f
             .params
@@ -606,6 +616,28 @@ impl Emitter {
             let resolved_ty = self.resolve_type(ty)?;
             self.values.insert(name.clone(), (id, resolved_ty.clone()));
             if let LlType::Ptr(addrspace) = resolved_ty {
+                let scratch_param_root = self
+                    .ir
+                    .scratch_family
+                    .as_ref()
+                    .filter(|fam| fam.param_offsets.contains(&(f.name.clone(), name.clone())))
+                    .map(|fam| fam.global_name.clone());
+                if let Some(root) = scratch_param_root {
+                    self.values.insert(name.clone(), (id, LlType::Int(32)));
+                    self.raw_offsets.insert(name.clone(), RawBufferOffset {
+                        const_off: 0,
+                        dyn_terms: vec![(TypedValue { ty: LlType::Int(32), value: LlValue::Local(name.clone()) }, 1)],
+                        root,
+                        addrspace: 0,
+                        unmodelable: false,
+                        device_addr_base: None,
+                    });
+                    self.unmodeled_pointers.insert(name.clone());
+                    self.pointer_storage.insert(name.clone(), StorageClass::Private);
+                    let false_id = self.const_bool(false)?;
+                    self.pointer_nullness.insert(name.clone(), false_id);
+                    continue;
+                }
                 let bda_data_buffer_parameter = self.bda_device_pointers
                     && addrspace == 0
                     && self.data_buffer_params.contains(name)
@@ -1040,66 +1072,81 @@ impl Emitter {
             }
         }
         if !structured_active {
-            self.branch_merges_header_only = false;
-            self.block_labels.clear();
-            self.branch_merges_by_header.clear();
-            if relooper_feed {
-                self.branch_merges = infer_direct_branch_merges(&body_blocks);
-                self.loop_merges.clear();
-                self.switch_merges = infer_switch_merges(&body_blocks);
-            } else if skip_source_cfg_construction {
-                if body_blocks.len() > crate::native::cfg::CROSS_ARM_EDGE_MAX_BLOCKS {
-                    self.branch_merges_by_header =
-                        infer_bounded_branch_merges_by_header(&body_blocks);
-                    self.branch_merges.clear();
+            for _ in 0..2 {
+                self.branch_merges_header_only = false;
+                self.block_labels.clear();
+                self.branch_merges_by_header.clear();
+                if relooper_feed {
+                    self.branch_merges = infer_direct_branch_merges(&body_blocks);
                     self.loop_merges.clear();
-                } else if crate::native::cfg::loop_forest_is_empty(&body_blocks) {
-                    self.branch_merges = infer_branch_merges(&body_blocks);
-                    self.loop_merges.clear();
-                } else {
-                    self.branch_merges_by_header =
-                        infer_bounded_branch_merges_by_header(&body_blocks);
-                    self.branch_merges.clear();
-                    self.loop_merges.clear();
-                }
-                self.switch_merges = infer_switch_merges_bounded(&body_blocks);
-            } else if body_blocks.len() > crate::native::cfg::CROSS_ARM_EDGE_MAX_BLOCKS {
-                body_blocks = funnel_shared_branch_dispatches(&body_blocks);
-                let mut refunnel_counter = body_blocks.len();
-                if let Some(refunnelled) =
-                    refunnel_one_deep_shared_arm(&body_blocks, &mut refunnel_counter)
-                {
-                    let ordinary_refunnelled = crate::native::cfg::structured_plan(&refunnelled);
-                    let construct_tree_refunnelled = ordinary_refunnelled.is_none();
-                    let plan = ordinary_refunnelled.or_else(|| {
-                        crate::native::cfg::structured_plan_construct_tree(&refunnelled)
-                    });
-                    if let Some(plan) = plan {
-                        self.construct_tree_active = construct_tree_refunnelled;
-                        body_blocks = plan.blocks;
-                        self.block_labels.clear();
-                        self.branch_merges = plan.branch_merges;
-                        self.branch_merges
-                            .extend(infer_direct_branch_merges(&body_blocks));
-                        self.branch_merges_by_header = plan.branch_merges_by_header;
-                        self.branch_merges_header_only = construct_tree_refunnelled;
-                        self.loop_merges = plan.loop_merges;
-                        self.switch_merges = plan.switch_merges;
-                        structured_active = true;
+                    self.switch_merges = infer_switch_merges(&body_blocks);
+                } else if skip_source_cfg_construction {
+                    if body_blocks.len() > crate::native::cfg::CROSS_ARM_EDGE_MAX_BLOCKS {
+                        self.branch_merges_by_header =
+                            infer_bounded_branch_merges_by_header(&body_blocks);
+                        self.branch_merges.clear();
+                        self.loop_merges.clear();
+                    } else if crate::native::cfg::loop_forest_is_empty(&body_blocks) {
+                        self.branch_merges = infer_branch_merges(&body_blocks);
+                        self.loop_merges.clear();
+                    } else {
+                        self.branch_merges_by_header =
+                            infer_bounded_branch_merges_by_header(&body_blocks);
+                        self.branch_merges.clear();
+                        self.loop_merges.clear();
                     }
+                    self.switch_merges = infer_switch_merges_bounded(&body_blocks);
+                } else if body_blocks.len() > crate::native::cfg::CROSS_ARM_EDGE_MAX_BLOCKS {
+                    body_blocks = funnel_shared_branch_dispatches(&body_blocks);
+                    let mut refunnel_counter = body_blocks.len();
+                    if let Some(refunnelled) =
+                        refunnel_one_deep_shared_arm(&body_blocks, &mut refunnel_counter)
+                    {
+                        let ordinary_refunnelled = crate::native::cfg::structured_plan(&refunnelled);
+                        let construct_tree_refunnelled = ordinary_refunnelled.is_none();
+                        let plan = ordinary_refunnelled.or_else(|| {
+                            crate::native::cfg::structured_plan_construct_tree(&refunnelled)
+                        });
+                        if let Some(plan) = plan {
+                            self.construct_tree_active = construct_tree_refunnelled;
+                            body_blocks = plan.blocks;
+                            self.block_labels.clear();
+                            self.branch_merges = plan.branch_merges;
+                            self.branch_merges
+                                .extend(infer_direct_branch_merges(&body_blocks));
+                            self.branch_merges_by_header = plan.branch_merges_by_header;
+                            self.branch_merges_header_only = construct_tree_refunnelled;
+                            self.loop_merges = plan.loop_merges;
+                            self.switch_merges = plan.switch_merges;
+                            structured_active = true;
+                        }
+                    }
+                    if !structured_active {
+                        self.branch_merges_by_header =
+                            infer_bounded_branch_merges_by_header(&body_blocks);
+                        self.branch_merges.clear();
+                        self.loop_merges.clear();
+                        self.switch_merges = infer_switch_merges_bounded(&body_blocks);
+                    }
+                } else {
+                    self.branch_merges = infer_branch_merges(&body_blocks);
+                    self.loop_merges = infer_loop_merges(&body_blocks);
+                    self.switch_merges = infer_switch_merges(&body_blocks);
                 }
                 if !structured_active {
-                    self.branch_merges_by_header =
-                        infer_bounded_branch_merges_by_header(&body_blocks);
-                    self.branch_merges.clear();
-                    self.loop_merges.clear();
-                    self.switch_merges = infer_switch_merges_bounded(&body_blocks);
+                    let has_unmerged_switches = body_blocks.iter().any(|b| {
+                        b.typed.as_ref().is_some_and(|t| t.switch.is_some())
+                            && !self.switch_merges.contains_key(&b.name)
+                    });
+
+                    if has_unmerged_switches {
+                        body_blocks = lower_unstructured_switches(&body_blocks);
+                        continue;
+                    }
                 }
-            } else {
-                self.branch_merges = infer_branch_merges(&body_blocks);
-                self.loop_merges = infer_loop_merges(&body_blocks);
-                self.switch_merges = infer_switch_merges(&body_blocks);
+                break;
             }
+
             if !self.branch_merges_header_only {
                 index_branch_merges_by_header(
                     &body_blocks,
@@ -1332,7 +1379,7 @@ impl Emitter {
                     }
                     if self.bda_device_pointers
                         && inst.opcode == TirOpcode::Load
-                        && matches!(inst.result_ty, Some(LlType::Ptr(1)))
+                        && matches!(inst.result_ty, Some(LlType::Ptr(1 | 2)))
                     {
                         if let Some(result) = inst.result.as_ref() {
                             self.bda_address_loads.insert(result.clone());
@@ -2907,6 +2954,11 @@ impl Emitter {
         name: &str,
         ty: &LlType,
     ) -> Result<Word, String> {
+        if let Some(family) = &self.ir.scratch_family {
+            if family.param_offsets.contains(&(func.to_string(), name.to_string())) {
+                return self.type_id(&LlType::Int(32));
+            }
+        }
         if let LlType::Ptr(addrspace) = ty {
             if self.bda_device_pointers
                 && *addrspace == 0
@@ -2971,7 +3023,16 @@ impl Emitter {
     }
 
     pub(super) fn emit_declaration(&mut self, decl: &LlDeclaration) -> Result<(), String> {
-        let ret_ty = self.resolve_type(&decl.ret)?;
+        let is_scratch_ret = self
+            .ir
+            .scratch_family
+            .as_ref()
+            .is_some_and(|fam| fam.ret_offsets.contains(&decl.name));
+        let ret_ty = if is_scratch_ret {
+            LlType::Int(32)
+        } else {
+            self.resolve_type(&decl.ret)?
+        };
         let ret_id = self.type_id(&ret_ty)?;
         let param_types: Vec<Word> = decl
             .params
@@ -3534,6 +3595,38 @@ mod tests {
     fn reorder(blocks: &mut Vec<BodyBlock>) -> Result<(), String> {
         let defuse = ReorderDefUse::from_blocks(blocks)?;
         reorder_forward_local_def_blocks(blocks, &defuse)
+    }
+
+    #[test]
+    fn bda_forward_addresses_tracks_constant_addrspace_gep_and_phi_cycles() {
+        let lines = [
+            "%root = load ptr addrspace(2), ptr %field_slot, align 8",
+            "%gep = getelementptr inbounds i32, ptr addrspace(2) %root, i64 4",
+            "%sel = select i1 %cond, ptr addrspace(2) %gep, ptr addrspace(2) %root",
+            "%slot = phi ptr addrspace(2) [ %sel, %pre ], [ %next, %continue ]",
+            "%next = phi ptr addrspace(2) [ %slot, %case0 ], [ %gep, %case1 ]",
+            "%orphan = phi ptr addrspace(2) [ %orphan.next, %a ]",
+            "%orphan.next = phi ptr addrspace(2) [ %orphan, %b ]",
+            "ret void",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        let tir = crate::native::tir::build(&lines, "%entry", &HashMap::default()).expect("tir");
+        let addresses = bda_forward_address_values(
+            &tir,
+            &HashSet::default(),
+            &HashSet::default(),
+        );
+
+        for expected in ["%root", "%gep", "%sel", "%slot", "%next"] {
+            assert!(
+                addresses.contains(expected),
+                "missing {expected}: {addresses:?}"
+            );
+        }
+        assert!(!addresses.contains("%orphan"), "{addresses:?}");
+        assert!(!addresses.contains("%orphan.next"), "{addresses:?}");
     }
 
     #[test]

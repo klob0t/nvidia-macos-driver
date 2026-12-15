@@ -429,6 +429,14 @@ impl Emitter {
         if let Some(callee_params) = callee_params {
             let args = self.function_call_args_for_params(call, &callee_params)?;
             for (index, arg, (param_name, param_ty)) in args {
+                let is_scratch_family_param = self
+                    .ir
+                    .scratch_family
+                    .as_ref()
+                    .is_some_and(|fam| fam.param_offsets.contains(&(call.callee.clone(), param_name.clone())));
+                if is_scratch_family_param {
+                    continue;
+                }
                 let _ = self.value_id_in(&arg.value, &arg.ty, instructions)?;
                 if !matches!(self.resolve_type(&param_ty)?, LlType::Ptr(_)) {
                     continue;
@@ -609,6 +617,33 @@ impl Emitter {
         let mut ids = Vec::with_capacity(args.len() + nullness_args.len());
         let mut workgroup_cursors = Vec::new();
         for (index, arg, (param_name, param_ty)) in args {
+            let is_scratch_family_param = self
+                .ir
+                .scratch_family
+                .as_ref()
+                .is_some_and(|fam| fam.param_offsets.contains(&(call.callee.clone(), param_name.clone())));
+            if is_scratch_family_param {
+                let raw = match &arg.value {
+                    LlValue::Local(name) => self.raw_offsets.get(name).cloned(),
+                    _ => None,
+                };
+                let offset_id = match raw {
+                    Some(raw) => self.emit_raw_byte_index(&raw, 0, instructions)?,
+                    None => match &arg.value {
+                        LlValue::Local(name)
+                            if self
+                                .values
+                                .get(name)
+                                .is_some_and(|(_, ty)| ty == &LlType::Int(32)) =>
+                        {
+                            self.value_id_in(&arg.value, &LlType::Int(32), instructions)?
+                        }
+                        _ => self.const_uint(0)?,
+                    },
+                };
+                ids.push(offset_id);
+                continue;
+            }
             if let Some(id) = self.data_buffer_array_call_arg_id(
                 &call.callee,
                 &param_name,

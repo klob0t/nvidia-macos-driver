@@ -99,9 +99,13 @@ fn keep_stated_align(scalar: u32, stated: Option<&Operand>) -> u32 {
 }
 
 pub fn lower(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    match crate::linearize::apply(bytes) {
+    let guarded = match crate::tail_guard::apply(bytes) {
+        Ok((g, _why)) => std::borrow::Cow::Owned(g),
+        Err(_) => std::borrow::Cow::Borrowed(bytes),
+    };
+    match crate::linearize::apply(&guarded) {
         Ok((lin, _why)) => lower_addresses(&lin),
-        Err(_) => lower_addresses(bytes),
+        Err(_) => lower_addresses(&guarded),
     }
 }
 /// A table the translator declared at TABLE_BINDING that buffer addresses can be read from: a StorageBuffer variable

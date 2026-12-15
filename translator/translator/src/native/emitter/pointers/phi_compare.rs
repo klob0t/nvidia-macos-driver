@@ -151,6 +151,40 @@ impl Emitter {
             Some(provenance),
         ) = (pointer_meta.as_ref(), pointer_provenance.as_ref())
         {
+            let root_name = self.values.iter().find_map(|(v_name, (id, _))| {
+                (*id == provenance.root).then_some(v_name.as_str())
+            });
+            let root_raw = root_name.and_then(|rn| self.raw_offsets.get(rn).cloned());
+            let root_is_byte_array = root_raw.is_some()
+                || root_name.is_some_and(|rn| {
+                    self.pointer_pointees.get(rn).is_some_and(crate::native::emitter::body::is_i8_array_type)
+                });
+            if root_is_byte_array {
+                let raw = if let Some(raw_base) = root_raw {
+                    if provenance.indices.is_empty() {
+                        raw_base
+                    } else {
+                        self.apply_raw_gep(raw_base, &provenance.source_ty, &provenance.indices)?
+                    }
+                } else if let Some(rn) = root_name {
+                    let base = RawBufferOffset::root(rn.to_string(), 0);
+                    if provenance.indices.is_empty() {
+                        base
+                    } else {
+                        self.apply_raw_gep(base, &provenance.source_ty, &provenance.indices)?
+                    }
+                } else {
+                    return Err(format!("cannot determine raw buffer offset for phi {name}"));
+                };
+                self.raw_offsets.insert(name.clone(), raw);
+                let LlType::Ptr(addrspace) = result_ty else {
+                    return Err(format!("expected pointer result type for phi {name}"));
+                };
+                self.define_unmodeled_pointer_value(&name, addrspace, pointee)?;
+                self.record_pointer_meta(name.clone(), meta.clone());
+                return Ok(());
+            }
+
             let result_type = self.ptr_type_id(*storage, pointee)?;
             let result = self.result_id(&name, &result_ty)?;
             let op = pointer_arithmetic_access_chain_op_for_storage(
@@ -497,6 +531,16 @@ impl Emitter {
         if !compatible_pointer_provenance(template, &provenance) {
             return self.phi_value_id(value, result_ty, instructions);
         }
+        let root_name = self.values.iter().find_map(|(v_name, (id, _))| {
+            (*id == provenance.root).then_some(v_name.as_str())
+        });
+        let root_is_byte_array = root_name.is_some_and(|rn| {
+            self.raw_offsets.contains_key(rn)
+                || self.pointer_pointees.get(rn).is_some_and(crate::native::emitter::body::is_i8_array_type)
+        });
+        if root_is_byte_array {
+            return self.phi_value_id(value, result_ty, instructions);
+        }
         let ptr_ty = self.ptr_type_id(meta.storage, pointee)?;
         let result = self.fresh();
         let op = pointer_arithmetic_access_chain_op_for_storage(
@@ -673,6 +717,9 @@ impl Emitter {
         rest: &str,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if self.emit_raw_pointer_icmp(pred, &name, &lhs.value, &rhs.value, instructions)? {
+            return Ok(());
+        }
         let is_equal = match pred {
             Op::IEqual => true,
             Op::INotEqual => false,
@@ -725,9 +772,6 @@ impl Emitter {
                 Some(result),
                 vec![Operand::IdRef(equal)],
             ));
-            return Ok(());
-        }
-        if self.emit_raw_pointer_icmp(pred, &name, &lhs.value, &rhs.value, instructions)? {
             return Ok(());
         }
         if self.emit_provenance_pointer_icmp(pred, &name, &lhs.value, &rhs.value, instructions)? {
@@ -785,6 +829,7 @@ impl Emitter {
                 self.pointer_nullness_for_compare(value)?
             }
             _ => {
+                self.record_icmp_pointer_call_sites(&lhs.value, &rhs.value);
                 return Err(format!(
                     "native emitter: pointer icmp is only supported against null: {rest}"
                 ))
@@ -970,7 +1015,18 @@ impl Emitter {
         rhs: &LlValue,
         instructions: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
-        if !matches!(pred, Op::IEqual | Op::INotEqual) {
+        let is_ordered = matches!(
+            pred,
+            Op::UGreaterThan
+                | Op::ULessThan
+                | Op::UGreaterThanEqual
+                | Op::ULessThanEqual
+                | Op::SGreaterThan
+                | Op::SLessThan
+                | Op::SGreaterThanEqual
+                | Op::SLessThanEqual
+        );
+        if !matches!(pred, Op::IEqual | Op::INotEqual) && !is_ordered {
             return Ok(false);
         }
         let (LlValue::Local(lhs_name), LlValue::Local(rhs_name)) = (lhs, rhs) else {
@@ -988,7 +1044,6 @@ impl Emitter {
 
         let result_ty = LlType::Bool;
         let result_type = self.type_id(&result_ty)?;
-        let equal = self.fresh();
         let (lhs_index, rhs_index) = match (
             lhs_raw.device_addr_base.is_some(),
             rhs_raw.device_addr_base.is_some(),
@@ -1007,6 +1062,27 @@ impl Emitter {
             }
             _ => return Ok(false),
         };
+        if is_ordered {
+            if lhs_raw.root != rhs_raw.root || lhs_raw.addrspace != rhs_raw.addrspace {
+                return Ok(false);
+            }
+            let int_pred = match pred {
+                Op::UGreaterThan | Op::SGreaterThan => Op::UGreaterThan,
+                Op::ULessThan | Op::SLessThan => Op::ULessThan,
+                Op::UGreaterThanEqual | Op::SGreaterThanEqual => Op::UGreaterThanEqual,
+                Op::ULessThanEqual | Op::SLessThanEqual => Op::ULessThanEqual,
+                _ => pred,
+            };
+            let result = self.result_id(name, &result_ty)?;
+            instructions.push(Self::inst(
+                int_pred,
+                Some(result_type),
+                Some(result),
+                vec![Operand::IdRef(lhs_index), Operand::IdRef(rhs_index)],
+            ));
+            return Ok(true);
+        }
+        let equal = self.fresh();
         instructions.push(Self::inst(
             Op::IEqual,
             Some(result_type),
@@ -1197,5 +1273,39 @@ impl Emitter {
             });
         }
         Ok(Some(equal.unwrap_or(self.const_bool(true)?)))
+    }
+    fn record_icmp_pointer_call_sites(&mut self, lhs: &LlValue, rhs: &LlValue) {
+        let Some(current_fn) = self.current_function.as_ref() else {
+            return;
+        };
+        if self.ir.entry_functions.contains(current_fn) {
+            return;
+        }
+        for val in [lhs, rhs] {
+            if let LlValue::Local(param_name) = val {
+                if self.param_values.contains(param_name) {
+                    if let Some(f_def) = self.ir.functions.iter().find(|f| &f.name == current_fn) {
+                        let param_pos = f_def.params.iter().position(|(name, _)| name == param_name);
+                        for caller in &self.ir.functions {
+                            for inst in caller.carrier_insts() {
+                                if let Some(call) = inst.call().as_deref() {
+                                    if call.callee == *current_fn
+                                        || call.callee.trim_start_matches('@') == current_fn.trim_start_matches('@')
+                                    {
+                                        if let Some(pos) = param_pos {
+                                            if let Some(arg) = call.args.get(pos) {
+                                                if let LlValue::Local(arg_name) = &arg.value {
+                                                    self.cursor_call_sites.insert((current_fn.clone(), arg_name.clone()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

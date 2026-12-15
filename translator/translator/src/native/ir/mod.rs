@@ -13,6 +13,8 @@ pub(crate) mod parse_cache;
 mod pointer_pointees;
 mod raw_buffer;
 mod static_init;
+pub(crate) mod scratch_family;
+pub(crate) use scratch_family::ScratchFamily;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum LlType {
@@ -185,6 +187,7 @@ pub(super) struct LlModule {
     pub(super) byte_addressed_raw_params: HashSet<(String, String)>,
     pub(super) call_connected_raw_params: HashSet<(String, String)>,
     pub(super) param_connected_raw_params: HashSet<(String, String)>,
+    pub(super) scratch_family: Option<ScratchFamily>,
 }
 
 fn infer_metadata_fc_buffer_locations(

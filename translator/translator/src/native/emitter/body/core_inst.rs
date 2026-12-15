@@ -474,6 +474,41 @@ impl Emitter {
                 self.param_values.insert(name.to_string());
                 return Ok(());
             }
+            if let Some(raw) = self
+                .raw_offsets
+                .get(source)
+                .cloned()
+                .filter(|raw| !raw.unmodelable && self.raw_byte_array_root_len(raw).is_some())
+            {
+                let offset_id = self.emit_raw_byte_index(&raw, 0, instructions)?;
+                let placeholder_id = self.fresh();
+                self.values
+                    .insert(name.to_string(), (placeholder_id, LlType::Int(32)));
+                self.inline_parameter_substitutions
+                    .push((placeholder_id, offset_id));
+                self.raw_offsets.insert(name.to_string(), raw);
+                self.unmodeled_pointers.insert(name.to_string());
+                self.pointer_storage
+                    .insert(name.to_string(), StorageClass::Private);
+                self.direct_param_values.insert(name.to_string());
+                self.param_values.insert(name.to_string());
+                let nullness = if let Some(nullness) = self.pointer_nullness.get(source).copied() {
+                    nullness
+                } else {
+                    let bool_ty = self.type_id(&LlType::Bool)?;
+                    let zero = self.const_uint(0)?;
+                    let is_null = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::IEqual,
+                        Some(bool_ty),
+                        Some(is_null),
+                        vec![Operand::IdRef(offset_id), Operand::IdRef(zero)],
+                    ));
+                    is_null
+                };
+                self.record_pointer_nullness(name.to_string(), nullness);
+                return Ok(());
+            }
         }
         let inline_raw = match (&argument.value, &resolved_ty) {
             (LlValue::Local(source), LlType::Ptr(addrspace)) => self
@@ -620,6 +655,35 @@ impl Emitter {
         alloca_ty: &LlType,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        let cur_fn = self.current_function.as_deref().unwrap_or("");
+        let scratch_family_info = self
+            .ir
+            .scratch_family
+            .as_ref()
+            .and_then(|fam| fam.alloca_offsets.get(&(cur_fn.to_string(), name.clone())).map(|&off| (fam.global_name.clone(), off)));
+        if let Some((root, base_offset)) = scratch_family_info {
+            let pointee = self.resolve_type(alloca_ty)?;
+            let result = self.result_id(&name, &LlType::Ptr(0))?;
+            self.emit_private_zero_pointer_value_at(
+                result,
+                &pointee,
+                &format!("scratch_family_alloca name={name}"),
+            )?;
+            self.pointer_storage.insert(name.clone(), StorageClass::Private);
+            self.pointer_pointees.insert(name.clone(), pointee);
+            self.raw_offsets.insert(name.clone(), RawBufferOffset {
+                const_off: base_offset as i64,
+                dyn_terms: vec![],
+                root,
+                addrspace: 0,
+                unmodelable: false,
+                device_addr_base: None,
+            });
+            self.unmodeled_pointers.insert(name.clone());
+            let is_null = self.const_bool(false)?;
+            self.record_pointer_nullness(name, is_null);
+            return Ok(());
+        }
         let pointee = self.resolve_type(alloca_ty)?;
         let effective_pointee = self
             .local_alloca_pointees
@@ -1272,7 +1336,7 @@ impl Emitter {
         name: String,
         _instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
-        if self.opaque_resource_pointers.contains(&name) && self.values.contains_key(&name) {
+        if self.is_opaque_resource_pointer(&name) && self.values.contains_key(&name) {
             return Ok(());
         }
         let src_ty = self.resolve_type(&src.ty)?;
@@ -1453,6 +1517,40 @@ impl Emitter {
             if let Some(base) = self.symbolic_buffer_address_for_pointer(src_name) {
                 self.symbolic_buffer_addresses.insert(name.clone(), base);
             }
+            let raw_opt = self.raw_offsets.get(src_name).cloned();
+            let is_scratch = raw_opt
+                .as_ref()
+                .is_some_and(|raw| self.raw_byte_array_root_len(raw).is_some())
+                || self
+                    .values
+                    .get(src_name)
+                    .is_some_and(|(_, ty)| ty == &LlType::Int(32));
+            if is_scratch {
+                let offset_id = match raw_opt {
+                    Some(raw) => self.emit_raw_byte_index(&raw, 0, instructions)?,
+                    None => self.value_id_in(&src.value, &LlType::Int(32), instructions)?,
+                };
+                let LlType::Int(bits) = dst_ty else { unreachable!() };
+                let result_type = self.type_id(&dst_ty)?;
+                let result = self.result_id(&name, &dst_ty)?;
+                if bits == 32 {
+                    instructions.push(Self::inst(
+                        Op::CopyObject,
+                        Some(result_type),
+                        Some(result),
+                        vec![Operand::IdRef(offset_id)],
+                    ));
+                    return Ok(());
+                } else {
+                    instructions.push(Self::inst(
+                        Op::UConvert,
+                        Some(result_type),
+                        Some(result),
+                        vec![Operand::IdRef(offset_id)],
+                    ));
+                    return Ok(());
+                }
+            }
         }
         let _ = self.value_id(&src.value, &src.ty)?;
         let zero = self.const_null(&dst_ty)?;
@@ -1560,6 +1658,39 @@ impl Emitter {
                             )?;
                             return Ok(());
                         }
+                        let src_raw = self.raw_offsets.get(obj_name).cloned();
+                        let is_scratch = src_raw
+                            .as_ref()
+                            .is_some_and(|r| self.raw_byte_array_root_len(r).is_some())
+                            || self
+                                .values
+                                .get(obj_name)
+                                .is_some_and(|(_, ty)| ty == &LlType::Int(32));
+                        if is_scratch {
+                            let offset_id = match src_raw {
+                                Some(r) => self.emit_raw_byte_index(&r, 0, instructions)?,
+                                None => self
+                                    .value_id_in(&object.value, &LlType::Int(32), instructions)?,
+                            };
+                            self.emit_raw_store(
+                                &LlType::Int(32),
+                                offset_id,
+                                &raw,
+                                align,
+                                instructions,
+                            )?;
+                            return Ok(());
+                        }
+                    } else if self.raw_byte_array_root_len(&raw).is_some() {
+                        let offset_id = self.const_uint(0)?;
+                        self.emit_raw_store(
+                            &LlType::Int(32),
+                            offset_id,
+                            &raw,
+                            align,
+                            instructions,
+                        )?;
+                        return Ok(());
                     }
                 }
                 if self.bda_device_pointers && matches!(object.ty, LlType::Ptr(1)) {
@@ -1670,8 +1801,32 @@ impl Emitter {
         )? {
             return Ok(());
         }
+        let object_id = if matches!(object.ty, LlType::Ptr(_)) {
+            if let LlValue::Local(obj_name) = &object.value {
+                let src_raw = self.raw_offsets.get(obj_name).cloned();
+                let is_scratch = src_raw
+                    .as_ref()
+                    .is_some_and(|r| self.raw_byte_array_root_len(r).is_some())
+                    || self
+                        .values
+                        .get(obj_name)
+                        .is_some_and(|(_, ty)| ty == &LlType::Int(32));
+                if is_scratch {
+                    match src_raw {
+                        Some(r) => self.emit_raw_byte_index(&r, 0, instructions)?,
+                        None => self
+                            .value_id_in(&object.value, &LlType::Int(32), instructions)?,
+                    }
+                } else {
+                    self.value_id_in(&object.value, &object.ty, instructions)?
+                }
+            } else {
+                self.value_id_in(&object.value, &object.ty, instructions)?
+            }
+        } else {
+            self.value_id_in(&object.value, &object.ty, instructions)?
+        };
         let ptr_id = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
-        let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
         instructions.push(Self::inst(
             Op::Store,
             None,
@@ -1781,7 +1936,16 @@ impl Emitter {
         if self.emit_value_air_call(&call, &name, instructions)? {
             return Ok(());
         }
-        let result_ty = self.resolve_type(&call.ret)?;
+        let is_scratch_ret = self
+            .ir
+            .scratch_family
+            .as_ref()
+            .is_some_and(|fam| fam.ret_offsets.contains(&call.callee));
+        let result_ty = if is_scratch_ret {
+            LlType::Int(32)
+        } else {
+            self.resolve_type(&call.ret)?
+        };
         self.validate_call_args(&call, instructions)?;
         let result_type = self.type_id(&result_ty)?;
         let result = self.result_id(&name, &result_ty)?;
@@ -1807,7 +1971,35 @@ impl Emitter {
             Some(result),
             ops,
         ));
-        if let LlType::Ptr(addrspace) = result_ty {
+        if is_scratch_ret {
+            let root = self
+                .ir
+                .scratch_family
+                .as_ref()
+                .map(|fam| fam.global_name.clone())
+                .unwrap_or_else(|| "@__scratch_private".to_string());
+            let mut ret_raw = RawBufferOffset::root(root, 0);
+            ret_raw.dyn_terms.push((
+                TypedValue {
+                    ty: LlType::Int(32),
+                    value: LlValue::Local(name.clone()),
+                },
+                1,
+            ));
+            self.raw_offsets.insert(name.clone(), ret_raw);
+            self.pointer_storage.insert(name.clone(), StorageClass::Private);
+            self.unmodeled_pointers.insert(name.clone());
+            let bool_ty = self.type_id(&LlType::Bool)?;
+            let zero = self.const_uint(0)?;
+            let is_null = self.fresh();
+            instructions.push(Self::inst(
+                Op::IEqual,
+                Some(bool_ty),
+                Some(is_null),
+                vec![Operand::IdRef(result), Operand::IdRef(zero)],
+            ));
+            self.record_pointer_nullness(name, is_null);
+        } else if let LlType::Ptr(addrspace) = result_ty {
             self.pointer_storage
                 .insert(name, llvm_pointer_storage(addrspace)?);
         }
@@ -2086,6 +2278,45 @@ impl Emitter {
         result_ty: LlType,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if matches!(result_ty, LlType::Ptr(_)) {
+            if let LlValue::Local(ptr_name) = &load.ptr.value {
+                if let Some(raw) = self.raw_offsets.get(ptr_name).cloned() {
+                    if let Some(_root_len) = self.raw_byte_array_root_len(&raw) {
+                        let offset_id = self.result_id(&name, &LlType::Int(32))?;
+                        let _ = self.emit_raw_byte_array_integer_load(
+                            offset_id,
+                            &LlType::Int(32),
+                            &raw,
+                            0,
+                            instructions,
+                        )?;
+                        self.values.insert(name.clone(), (offset_id, LlType::Int(32)));
+                        let mut loaded_raw = RawBufferOffset::root(raw.root.clone(), raw.addrspace);
+                        loaded_raw.dyn_terms.push((
+                            TypedValue {
+                                ty: LlType::Int(32),
+                                value: LlValue::Local(name.clone()),
+                            },
+                            1,
+                        ));
+                        self.raw_offsets.insert(name.clone(), loaded_raw);
+                        self.pointer_storage.insert(name.clone(), StorageClass::Private);
+                        self.unmodeled_pointers.insert(name.clone());
+                        let bool_ty = self.type_id(&LlType::Bool)?;
+                        let zero = self.const_uint(0)?;
+                        let is_null = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::IEqual,
+                            Some(bool_ty),
+                            Some(is_null),
+                            vec![Operand::IdRef(offset_id), Operand::IdRef(zero)],
+                        ));
+                        self.record_pointer_nullness(name, is_null);
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let result_type = self.type_id(&result_ty)?;
         let result = self.result_id(&name, &result_ty)?;
         // DIAGNOSTIC (NVMTL_DEVHANDLE_TRACE=1): the id is allocated HERE, before any branch below picks
@@ -2150,12 +2381,12 @@ impl Emitter {
                 // the buffer is reached through a device address or bound directly (Blender binds its 17-sampler argument
                 // buffer directly; refusing it left the pipeline unbuilt and crashed Blender). Textures keep the
                 // device-address requirement: a directly bound buffer's texture fields have their own bindings.
-                let sampler_field = matches!(result_ty, LlType::Ptr(2)) && self.opaque_sampler_pointers.contains(&name)
+                let sampler_field = matches!(result_ty, LlType::Ptr(2)) && self.is_opaque_sampler_pointer(&name)
                     && crate::argument_buffer_samplers_on();
                 if (raw.device_addr_base.is_some() || sampler_field)
                     && crate::reflect::bindless_fixed_fields_on()
                     && ((matches!(result_ty, LlType::Ptr(1))
-                        && self.opaque_resource_pointers.contains(&name))
+                        && self.is_opaque_resource_pointer(&name))
                         || sampler_field)
                 {
                     let sampler = matches!(result_ty, LlType::Ptr(2));
@@ -2196,7 +2427,7 @@ impl Emitter {
                     );
                     return Ok(());
                 }
-                if self.bda_device_pointers && !self.opaque_resource_pointers.contains(&name) {
+                if self.bda_device_pointers && !self.is_opaque_resource_pointer(&name) {
                     if let LlType::Ptr(1 | 2) = result_ty {
                         let addr = self.result_id(&bda_address_name(&name), &LlType::Int(64))?;
                         self.emit_raw_load(addr, &LlType::Int(64), &raw, load.align, instructions)?;

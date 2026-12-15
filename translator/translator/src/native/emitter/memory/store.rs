@@ -427,6 +427,24 @@ impl Emitter {
         extra_byte: u64,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if self.raw_byte_array_root_len(raw).is_some() {
+            let u8_ty = self.type_id(&LlType::Int(8))?;
+            let u8_val = self.fresh();
+            instructions.push(Self::inst(
+                Op::UConvert,
+                Some(u8_ty),
+                Some(u8_val),
+                vec![Operand::IdRef(value)],
+            ));
+            self.emit_raw_byte_array_integer_store(
+                &LlType::Int(8),
+                u8_val,
+                raw,
+                extra_byte,
+                instructions,
+            )?;
+            return Ok(());
+        }
         let uint_ty = self.type_id(&LlType::Int(32))?;
         let byte_index = self.emit_raw_byte_index(raw, extra_byte, instructions)?;
         let word_index = self.fresh();

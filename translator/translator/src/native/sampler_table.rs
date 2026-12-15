@@ -24,7 +24,69 @@ struct Table {
     elements: Vec<String>,
 }
 
+const ARRAY_WRAPPER: &str = "%\"struct.metal::array\"";
+
+/// Local research fix (2026-11-12, Blender Cycles): `constexpr constant metal::array<sampler, N> table` is a
+/// `%"struct.metal::array" { [N x sampler] [...] }` constant read with `gep %"struct.metal::array", @t, i64 0, i32 0, i64 IDX, i32 0`.
+/// Rewrites a wrapper constant that holds exactly one sampler array into the plain array form handled below
+/// (`[N x sampler]` constant, `gep [N x sampler], @t, i64 0, i64 IDX, i32 0`). Text it does not recognise is left alone.
+fn unwrap_sampler_array_tables(san_ll: &str) -> Cow<'_, str> {
+    if !san_ll.contains(ARRAY_WRAPPER) {
+        return Cow::Borrowed(san_ll);
+    }
+    let mut globals: Vec<(String, usize)> = Vec::new();
+    for line in san_ll.lines() {
+        let Some(rest) = line.strip_prefix('@') else { continue };
+        let Some((name, def)) = rest.split_once(" = ") else { continue };
+        let Some((head, body)) = def.split_once(&format!("constant {ARRAY_WRAPPER} {{ [")) else { continue };
+        if !head.contains("addrspace(2)") {
+            continue;
+        }
+        let Some((count, after)) = body.split_once(" x ") else { continue };
+        let (Ok(count), true) = (count.parse::<usize>(), after.starts_with(SAMPLER_TYPE)) else { continue };
+        if def.trim_end().ends_with("] }, align 8") || def.trim_end().ends_with("] }") || def.contains("] }, align") {
+            globals.push((name.to_string(), count));
+        }
+    }
+    if globals.is_empty() {
+        return Cow::Borrowed(san_ll);
+    }
+    let mut out = String::with_capacity(san_ll.len());
+    for line in san_ll.lines() {
+        let mut line = line.to_string();
+        for (name, count) in &globals {
+            let array_ty = format!("[{count} x {SAMPLER_TYPE}]");
+            if line.starts_with(&format!("@{name} = ")) {
+                line = line.replacen(&format!("constant {ARRAY_WRAPPER} {{ ["), "constant [", 1);
+                line = line.replacen(&format!("{count} x {SAMPLER_TYPE}] ["), &format!("{count} x {SAMPLER_TYPE}] ["), 1);
+                // drop the struct's closing brace: `... ] }, align 8` -> `... ], align 8`
+                line = line.replacen("] }, align", "], align", 1);
+            } else if line.contains(&format!("getelementptr inbounds {ARRAY_WRAPPER}, ptr addrspace(2) @{name}, i64 0, i32 0, "))
+                || line.contains(&format!("getelementptr {ARRAY_WRAPPER}, ptr addrspace(2) @{name}, i64 0, i32 0, "))
+            {
+                line = line
+                    .replacen(&format!("{ARRAY_WRAPPER}, ptr addrspace(2) @{name}, i64 0, i32 0, "), &format!("{array_ty}, ptr addrspace(2) @{name}, i64 0, "), 1);
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Cow::Owned(out)
+}
+
 pub(crate) fn lower_global_sampler_tables(san_ll: &str) -> Cow<'_, str> {
+    let unwrapped = unwrap_sampler_array_tables(san_ll);
+    if let Cow::Owned(text) = unwrapped {
+        // lower the unwrapped text; if the table cannot be lowered after all, hand back the module as it was written
+        return match lower_global_sampler_tables_plain(&text) {
+            Cow::Owned(lowered) => Cow::Owned(lowered),
+            Cow::Borrowed(_) => Cow::Borrowed(san_ll),
+        };
+    }
+    lower_global_sampler_tables_plain(san_ll)
+}
+
+fn lower_global_sampler_tables_plain(san_ll: &str) -> Cow<'_, str> {
     if !san_ll.contains(SAMPLER_TYPE) || !san_ll.contains("x %\"struct.metal::sampler\"]") {
         return Cow::Borrowed(san_ll);
     }
@@ -100,7 +162,50 @@ fn count_token(text: &str, token: &str) -> usize {
     count
 }
 
+/// Local research fix (2026-11-12): value names repeat across functions (`%agg.tmp.sroa.0.0..sroa_idx.i` in a Cycles
+/// kernel names the table address in one function and a `ShaderData` field in another), so the lowering works one
+/// function at a time and the table's own definition is dropped once every use is gone.
 fn lower_one_table(text: &str, table: &Table) -> Option<String> {
+    let global = format!("@{}", table.name);
+    let mut out = String::with_capacity(text.len());
+    let mut segment = String::new();
+    let mut in_function = false;
+    let mut flush = |segment: &mut String, out: &mut String| -> Option<()> {
+        if segment.is_empty() {
+            return Some(());
+        }
+        if segment.contains(&global) {
+            let lowered = lower_one_table_segment(segment, table)?;
+            out.push_str(&lowered);
+        } else {
+            out.push_str(segment);
+        }
+        segment.clear();
+        Some(())
+    };
+    for line in text.lines() {
+        if !in_function && line.starts_with("define ") {
+            flush(&mut segment, &mut out)?;
+            in_function = true;
+        }
+        let is_def = line.trim_start().starts_with(&format!("{global} = "));
+        if !is_def {
+            segment.push_str(line);
+            segment.push('\n');
+        }
+        if in_function && line == "}" {
+            flush(&mut segment, &mut out)?;
+            in_function = false;
+        }
+    }
+    flush(&mut segment, &mut out)?;
+    if out.contains(&global) {
+        return None;
+    }
+    Some(out)
+}
+
+fn lower_one_table_segment(text: &str, table: &Table) -> Option<String> {
     let global = format!("@{}", table.name);
     let type_array = format!("[{} x {SAMPLER_TYPE}]", table.elements.len());
     // address of an element's pointer field: (result, index operand)
