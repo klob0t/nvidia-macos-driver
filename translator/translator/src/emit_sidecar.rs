@@ -313,11 +313,19 @@ impl EmitSidecar {
         if self.air_access_aligns.is_empty() || remap.is_empty() {
             return;
         }
-        let moved: Vec<(Word, Word, (u32, u32))> = self
-            .air_access_aligns
-            .iter()
-            .filter_map(|(k, h)| Some((*k, *remap.get(k)?, *h)))
-            .collect();
+        let moved: Vec<(Word, Word, (u32, u32))> = if clone && remap.len() < self.air_access_aligns.len() {
+            let mut moved: Vec<(Word, Word, (u32, u32))> = remap
+                .iter()
+                .filter_map(|(&k, &to)| Some((k, to, *self.air_access_aligns.get(&k)?)))
+                .collect();
+            moved.sort_unstable_by_key(|&(k, _, _)| k);
+            moved
+        } else {
+            self.air_access_aligns
+                .iter()
+                .filter_map(|(k, h)| Some((*k, *remap.get(k)?, *h)))
+                .collect()
+        };
         if !clone {
             for (k, _, _) in &moved {
                 self.air_access_aligns.remove(k);

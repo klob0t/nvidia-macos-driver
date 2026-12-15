@@ -392,6 +392,7 @@ struct Ctx {
     singleton_types: HashMap<SingletonType, Word>,
     struct_cache: HashMap<(Op, Option<Word>, Vec<Operand>), Word>,
     phase_value_types: Option<HashMap<Word, Word>>,
+    phase_const_u32: Option<(HashMap<Word, u32>, usize, usize)>,
     phase_type_positions: Option<HashMap<Word, (bool, usize)>>,
     image_dims: HashMap<Word, (Dim, bool)>,
     image_comp: HashMap<Word, ImageComp>,
@@ -486,6 +487,7 @@ impl Ctx {
             singleton_types: HashMap::default(),
             struct_cache: HashMap::default(),
             phase_value_types: None,
+            phase_const_u32: None,
             phase_type_positions: None,
             image_dims: HashMap::default(),
             image_comp: HashMap::default(),
@@ -2852,6 +2854,49 @@ pub(crate) fn fit_local_size_to_ceiling(
     ))
 }
 
+fn collect_phase_const_u32(ctx: &Ctx) -> (HashMap<Word, u32>, usize, usize) {
+    let mut map = HashMap::default();
+    for inst in ctx
+        .module
+        .types_global_values
+        .iter()
+        .chain(ctx.new_globals.iter())
+    {
+        if inst.class.opcode != Op::Constant {
+            continue;
+        }
+        let Some(id) = inst.result_id else {
+            continue;
+        };
+        let val = match inst.operands.first() {
+            Some(Operand::LiteralBit32(value)) => Some(*value),
+            Some(Operand::LiteralBit64(value)) => u32::try_from(*value).ok(),
+            _ => None,
+        };
+        if let Some(v) = val {
+            map.entry(id).or_insert(v);
+        }
+    }
+    (
+        map,
+        ctx.module.types_global_values.len(),
+        ctx.new_globals.len(),
+    )
+}
+
+fn with_phase_value_types<R>(
+    ctx: &mut Ctx,
+    function_idx: usize,
+    f: impl FnOnce(&mut Ctx) -> R,
+) -> R {
+    ctx.phase_value_types = Some(function_value_types(ctx, function_idx));
+    ctx.phase_const_u32 = Some(collect_phase_const_u32(ctx));
+    let out = f(ctx);
+    ctx.phase_value_types = None;
+    ctx.phase_const_u32 = None;
+    out
+}
+
 pub(crate) fn transform_with_options_and_sidecar(
     module: Module,
     emit_sidecar: crate::emit_sidecar::EmitSidecar,
@@ -2903,7 +2948,9 @@ pub(crate) fn transform_with_options_and_sidecar(
     entry_idx = find_entry_index(&ctx.module, entry_name)
         .ok_or_else(|| "entry vanished after helper cleanup".to_string())?;
     recover_inlined_local_pointer_fields(&mut ctx, entry_idx);
-    compose_derived_access_chains(&mut ctx, entry_idx);
+    with_phase_value_types(&mut ctx, entry_idx, |ctx| {
+        compose_derived_access_chains(ctx, entry_idx)
+    });
     neutralize_null_access_chains(&mut ctx, entry_idx);
 
     debug_phase!("interface start");
@@ -2925,8 +2972,10 @@ pub(crate) fn transform_with_options_and_sidecar(
 
     debug_phase!("air lowering start");
     ctx.phase_value_types = Some(function_value_types(&ctx, entry_idx));
+    ctx.phase_const_u32 = Some(collect_phase_const_u32(&ctx));
     let air_lowering = lower_air_calls(&mut ctx, entry_idx);
     ctx.phase_value_types = None;
+    ctx.phase_const_u32 = None;
     air_lowering?;
     aliased_imageblock::lower_aliased_imageblock(
         &mut ctx,
@@ -2942,8 +2991,12 @@ pub(crate) fn transform_with_options_and_sidecar(
             .unwrap_or_default(),
     )?;
     resources::collapse_late_pointer_and_opaque_wrappers(&mut ctx, entry_idx)?;
-    recover_unique_local_pointer_field_loads(&mut ctx, entry_idx);
-    recover_inlined_local_dynamic_pointer_fields(&mut ctx, entry_idx)?;
+    with_phase_value_types(&mut ctx, entry_idx, |ctx| {
+        recover_unique_local_pointer_field_loads(ctx, entry_idx)
+    });
+    with_phase_value_types(&mut ctx, entry_idx, |ctx| {
+        recover_inlined_local_dynamic_pointer_fields(ctx, entry_idx)
+    })?;
     lower_private_memory_atomics(&mut ctx, entry_idx);
 
     guard_integer_division_by_zero(&mut ctx, entry_idx);
@@ -2971,7 +3024,9 @@ pub(crate) fn transform_with_options_and_sidecar(
     for function_idx in 0..ctx.module.functions.len() {
         expose_nullable_memory_bases(&mut ctx, function_idx);
     }
-    compose_derived_access_chains(&mut ctx, entry_idx);
+    with_phase_value_types(&mut ctx, entry_idx, |ctx| {
+        compose_derived_access_chains(ctx, entry_idx)
+    });
     rewrite_scalar_pointer_arithmetic_access_chains(&mut ctx, entry_idx);
     for function_idx in 0..ctx.module.functions.len() {
         drop_overindexed_zero_tail(&mut ctx, function_idx);
@@ -2979,9 +3034,15 @@ pub(crate) fn transform_with_options_and_sidecar(
     for function_idx in 0..ctx.module.functions.len() {
         lower_private_low_byte_word_load(&mut ctx, function_idx);
     }
-    reroot_demoted_array_element_overindex(&mut ctx, entry_idx);
-    remap_word_index_to_struct_member(&mut ctx, entry_idx);
-    remap_overflow_word_index_to_outer_member(&mut ctx, entry_idx);
+    with_phase_value_types(&mut ctx, entry_idx, |ctx| {
+        reroot_demoted_array_element_overindex(ctx, entry_idx)
+    });
+    with_phase_value_types(&mut ctx, entry_idx, |ctx| {
+        remap_word_index_to_struct_member(ctx, entry_idx)
+    });
+    with_phase_value_types(&mut ctx, entry_idx, |ctx| {
+        remap_overflow_word_index_to_outer_member(ctx, entry_idx)
+    });
     for function_idx in 0..ctx.module.functions.len() {
         remap_dynamic_word_index_to_array_member(&mut ctx, function_idx);
     }
@@ -2989,47 +3050,73 @@ pub(crate) fn transform_with_options_and_sidecar(
         remap_dynamic_word_index_to_array_struct_field(&mut ctx, function_idx);
     }
     drop_writeonly_dead_local_array_stores(&mut ctx, entry_idx);
-    lower_cross_member_subword_load(&mut ctx, entry_idx)?;
+    with_phase_value_types(&mut ctx, entry_idx, |ctx| {
+        lower_cross_member_subword_load(ctx, entry_idx)
+    })?;
     lower_cross_member_subword_store(&mut ctx, entry_idx);
     lower_subword_scalar_store(&mut ctx, entry_idx);
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_strided_descent_access_chains(&mut ctx, function_idx);
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_dynamic_struct_index_reinterpret(&mut ctx, function_idx)?;
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_dynamic_struct_index_reinterpret(ctx, function_idx)
+        })?;
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_dynamic_struct_index_subword_reinterpret(&mut ctx, function_idx)?;
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_dynamic_struct_index_subword_reinterpret(ctx, function_idx)
+        })?;
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_dynamic_struct_index_wide_word_reinterpret(&mut ctx, function_idx)?;
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_dynamic_struct_index_wide_word_reinterpret(ctx, function_idx)
+        })?;
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_dynamic_struct_index_vector_reinterpret(&mut ctx, function_idx)?;
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_dynamic_struct_index_vector_reinterpret(ctx, function_idx)
+        })?;
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_dynamic_homogeneous_struct_index_load(&mut ctx, function_idx)?;
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_dynamic_homogeneous_struct_index_load(ctx, function_idx)
+        })?;
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_chained_element_reinterpret(&mut ctx, function_idx)?;
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_chained_element_reinterpret(ctx, function_idx)
+        })?;
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_byte_buffer_chained_reinterpret(&mut ctx, function_idx)?;
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_byte_buffer_chained_reinterpret(ctx, function_idx)
+        })?;
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_raw_byte_pointer_direct_loads(&mut ctx, function_idx);
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_raw_byte_pointer_direct_loads(ctx, function_idx)
+        });
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_raw_byte_pointer_wide_loads(&mut ctx, function_idx);
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_raw_byte_pointer_wide_loads(ctx, function_idx)
+        });
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_raw_byte_pointer_wide_stores(&mut ctx, function_idx);
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_raw_byte_pointer_wide_stores(ctx, function_idx)
+        });
     }
     for function_idx in 0..ctx.module.functions.len() {
-        fold_block_view_element_offsets(&mut ctx, function_idx);
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            fold_block_view_element_offsets(ctx, function_idx)
+        });
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_dynamic_struct_index_subword_reinterpret(&mut ctx, function_idx)?;
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_dynamic_struct_index_subword_reinterpret(ctx, function_idx)
+        })?;
     }
     decorate_ptr_access_chain_base_strides(&mut ctx);
     rewrite_reinterpret_scalar_loads(&mut ctx, entry_idx);
@@ -3045,12 +3132,18 @@ pub(crate) fn transform_with_options_and_sidecar(
     }
     resources::collapse_late_pointer_and_opaque_wrappers(&mut ctx, entry_idx)?;
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_exact_raw_byte_block_memory(&mut ctx, function_idx);
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_exact_raw_byte_block_memory(ctx, function_idx)
+        });
     }
     for function_idx in 0..ctx.module.functions.len() {
-        rewrite_raw_byte_pointer_wide_loads(&mut ctx, function_idx);
+        with_phase_value_types(&mut ctx, function_idx, |ctx| {
+            rewrite_raw_byte_pointer_wide_loads(ctx, function_idx)
+        });
     }
-    rewrite_flat_scalar_ptr_access_through_vector_array(&mut ctx, entry_idx);
+    with_phase_value_types(&mut ctx, entry_idx, |ctx| {
+        rewrite_flat_scalar_ptr_access_through_vector_array(ctx, entry_idx)
+    });
     for function_idx in 0..ctx.module.functions.len() {
         rewrite_exact_raw_word_loads(&mut ctx, function_idx);
     }

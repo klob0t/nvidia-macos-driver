@@ -204,6 +204,32 @@ impl Emitter {
         }
     }
 
+    pub(in crate::native::emitter) fn is_opaque_resource_pointer(&self, name: &str) -> bool {
+        let mut name = name.to_string();
+        loop {
+            if self.opaque_resource_pointers.contains(&name) {
+                return true;
+            }
+            match crate::native::cfg::clone_crossarm::clone_source_name(&name) {
+                Some(source) => name = source,
+                None => return false,
+            }
+        }
+    }
+
+    pub(in crate::native::emitter) fn is_opaque_sampler_pointer(&self, name: &str) -> bool {
+        let mut name = name.to_string();
+        loop {
+            if self.opaque_sampler_pointers.contains(&name) {
+                return true;
+            }
+            match crate::native::cfg::clone_crossarm::clone_source_name(&name) {
+                Some(source) => name = source,
+                None => return false,
+            }
+        }
+    }
+
     pub(in crate::native::emitter) fn root_is_word_addressable(&self, root: &str) -> bool {
         self.pointer_pointees
             .get(root)

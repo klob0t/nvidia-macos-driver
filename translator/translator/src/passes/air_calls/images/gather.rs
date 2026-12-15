@@ -583,6 +583,7 @@ pub(in crate::passes) fn valid_sampler_value(
         .emit_sidecar
         .device_handle_heap_loads
         .iter()
+        .rev()
         .find(|fact| fact.sampler && fact.id == samp)
         .map(|fact| fact.slot)
     {

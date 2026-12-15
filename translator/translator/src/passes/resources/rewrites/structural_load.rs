@@ -159,8 +159,24 @@ pub(in crate::passes) fn flattened_workgroup_leaf_rewrite(
         return None;
     }
     let leaf_count = homogeneous_leaf_count(types, indexed_pointee, desired_pointee)?;
-    if leaf_count <= 1 {
-        return None;
+    if leaf_count == 1 {
+        // A scalar address into an array of one-field records still needs the
+        // member index. Keep the record index unchanged: one record is one leaf.
+        // Limit this repair to a direct single-member wrapper; nested or padded
+        // layouts require an explicit layout-aware path.
+        let record = types.get(&indexed_pointee)?;
+        if record.class.opcode != Op::TypeStruct
+            || record.operands.as_slice() != [Operand::IdRef(desired_pointee)]
+        {
+            return None;
+        }
+        let zero = ctx.const_uint(0);
+        let ptr_ty = ctx.ty_ptr(StorageClass::Workgroup, desired_pointee);
+        return Some((ptr_ty, vec![
+            Operand::IdRef(*base),
+            Operand::IdRef(*flat_index),
+            Operand::IdRef(zero),
+        ]));
     }
     let (record_index, leaf_index) = split_flat_workgroup_index(
         ctx,

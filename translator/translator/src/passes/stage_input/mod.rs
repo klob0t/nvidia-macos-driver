@@ -947,12 +947,17 @@ pub(super) fn build_stage_input(
             // variable. One `[N x sampler]` variable at the first binding compiled, but on NVK its
             // element 1 read past that count-1 binding and sampled with the wrong sampler (GPU
             // probe 10-28: linear sampler in slot 1 returned the nearest result).
-            let array_count = declared_count.filter(|count| *count > 1);
+            let llvm_count = ptr_pointee(&defs, *pty)
+                .and_then(|pointee| array_type(&defs, pointee).map(|(_, length)| length));
+            // A byval array of one still needs its element load materialized. Its descriptor
+            // count alone cannot distinguish it from a scalar sampler parameter.
+            let array_count = declared_count
+                .filter(|count| *count > 1 || (*count == 1 && llvm_count == Some(1)))
+                .or_else(|| (declared_count.is_none() && llvm_count == Some(1)).then_some(1));
             if let Some(count) = array_count {
-                let pointee = ptr_pointee(&defs, *pty).ok_or_else(|| {
+                ptr_pointee(&defs, *pty).ok_or_else(|| {
                     format!("sampler array parameter {pid} type {pty} is not a pointer")
                 })?;
-                let llvm_count = array_type(&defs, pointee).map(|(_, length)| length);
                 if llvm_count != Some(count) {
                     return Err(format!(
                         "entry parameter {idx} occupies {count} sampler descriptors per \

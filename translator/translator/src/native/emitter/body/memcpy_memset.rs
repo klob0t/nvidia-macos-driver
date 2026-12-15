@@ -1653,6 +1653,18 @@ impl Emitter {
             else {
                 return Ok(false);
             };
+            if dst_storage == StorageClass::Private && src_storage == StorageClass::Function {
+                return self.emit_leaf_memcpy_private_from_function(
+                    dst_base,
+                    src_base,
+                    &dst_agg,
+                    &src_agg,
+                    dst_start,
+                    src_start,
+                    len,
+                    instructions,
+                );
+            }
             if [dst_storage, src_storage].iter().any(|storage| {
                 matches!(
                     storage,
@@ -1727,6 +1739,201 @@ impl Emitter {
             }
             Ok(true)
         })
+    }
+
+    fn emit_leaf_memcpy_private_from_function(
+        &mut self,
+        dst_base: Word,
+        src_base: Word,
+        dst_agg: &LlType,
+        src_agg: &LlType,
+        dst_start: u64,
+        src_start: u64,
+        len: u64,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let (dst_size, _) = self.raw_type_size_align(dst_agg)?;
+        let (src_size, _) = self.raw_type_size_align(src_agg)?;
+        if dst_start + len > dst_size || src_start + len > src_size {
+            return Ok(false);
+        }
+        let mut dst_leaves = Vec::new();
+        let mut src_leaves = Vec::new();
+        if !self.collect_memcpy_leaves(
+            dst_agg,
+            0,
+            dst_start,
+            dst_start + len,
+            &mut Vec::new(),
+            &mut dst_leaves,
+        )? || !self.collect_memcpy_leaves(
+            src_agg,
+            0,
+            src_start,
+            src_start + len,
+            &mut Vec::new(),
+            &mut src_leaves,
+        )? {
+            return Ok(false);
+        }
+        if dst_leaves.is_empty() {
+            return Ok(false);
+        }
+
+        let mut loaded_src_scalars: HashMap<usize, Word> = HashMap::default();
+
+        for (dst_off, dst_path, dst_ty) in &dst_leaves {
+            let (dst_leaf_size, _) = self.raw_type_size_align(dst_ty)?;
+            let dst_rel = dst_off - dst_start;
+
+            let mut found_src = None;
+            for (src_idx, (src_off, src_path, src_ty)) in src_leaves.iter().enumerate() {
+                let (src_leaf_size, _) = self.raw_type_size_align(src_ty)?;
+                let src_rel = src_off - src_start;
+                if src_rel <= dst_rel && dst_rel < src_rel + src_leaf_size {
+                    found_src = Some((src_idx, src_rel, src_path, src_ty, src_leaf_size));
+                    break;
+                }
+            }
+
+            match found_src {
+                None => {
+                    if *dst_ty == LlType::Int(8) && dst_leaf_size == 1 {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+                Some((src_idx, src_rel, src_path, src_ty, src_leaf_size)) => {
+                    let k = dst_rel - src_rel;
+                    if dst_rel + dst_leaf_size > src_rel + src_leaf_size {
+                        return Ok(false);
+                    }
+                    if k == 0 && dst_leaf_size == src_leaf_size {
+                        let src_ptr = self.emit_leaf_chain(
+                            src_base,
+                            StorageClass::Function,
+                            src_path,
+                            src_ty,
+                            instructions,
+                        )?;
+                        let dst_ptr = self.emit_leaf_chain(
+                            dst_base,
+                            StorageClass::Private,
+                            dst_path,
+                            dst_ty,
+                            instructions,
+                        )?;
+                        let src_ty_id = self.type_id(src_ty)?;
+                        let mut value = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::Load,
+                            Some(src_ty_id),
+                            Some(value),
+                            vec![Operand::IdRef(src_ptr)],
+                        ));
+                        if dst_ty != src_ty {
+                            let dst_ty_id = self.type_id(dst_ty)?;
+                            let cast = self.fresh();
+                            instructions.push(Self::inst(
+                                Op::Bitcast,
+                                Some(dst_ty_id),
+                                Some(cast),
+                                vec![Operand::IdRef(value)],
+                            ));
+                            value = cast;
+                        }
+                        instructions.push(Self::inst(
+                            Op::Store,
+                            None,
+                            None,
+                            vec![Operand::IdRef(dst_ptr), Operand::IdRef(value)],
+                        ));
+                    } else if *dst_ty == LlType::Int(8) && dst_leaf_size == 1 && src_leaf_size > 1 {
+                        let uint_bits = (src_leaf_size * 8) as u32;
+                        if uint_bits != 16 && uint_bits != 32 && uint_bits != 64 {
+                            return Ok(false);
+                        }
+                        let uint_ty = LlType::Int(uint_bits);
+                        let uint_ty_id = self.type_id(&uint_ty)?;
+
+                        let uint_val = if let Some(&cached) = loaded_src_scalars.get(&src_idx) {
+                            cached
+                        } else {
+                            let src_ptr = self.emit_leaf_chain(
+                                src_base,
+                                StorageClass::Function,
+                                src_path,
+                                src_ty,
+                                instructions,
+                            )?;
+                            let src_ty_id = self.type_id(src_ty)?;
+                            let raw_val = self.fresh();
+                            instructions.push(Self::inst(
+                                Op::Load,
+                                Some(src_ty_id),
+                                Some(raw_val),
+                                vec![Operand::IdRef(src_ptr)],
+                            ));
+                            let cast_val = if src_ty == &uint_ty {
+                                raw_val
+                            } else {
+                                let c = self.fresh();
+                                instructions.push(Self::inst(
+                                    Op::Bitcast,
+                                    Some(uint_ty_id),
+                                    Some(c),
+                                    vec![Operand::IdRef(raw_val)],
+                                ));
+                                c
+                            };
+                            loaded_src_scalars.insert(src_idx, cast_val);
+                            cast_val
+                        };
+
+                        let shifted_val = if k == 0 {
+                            uint_val
+                        } else {
+                            let shift_amount = (k * 8) as i64;
+                            let shift_const = self.const_signed_int(uint_bits, shift_amount)?;
+                            let s = self.fresh();
+                            instructions.push(Self::inst(
+                                Op::ShiftRightLogical,
+                                Some(uint_ty_id),
+                                Some(s),
+                                vec![Operand::IdRef(uint_val), Operand::IdRef(shift_const)],
+                            ));
+                            s
+                        };
+
+                        let u8_ty_id = self.type_id(&LlType::Int(8))?;
+                        let byte_val = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::UConvert,
+                            Some(u8_ty_id),
+                            Some(byte_val),
+                            vec![Operand::IdRef(shifted_val)],
+                        ));
+
+                        let dst_ptr = self.emit_leaf_chain(
+                            dst_base,
+                            StorageClass::Private,
+                            dst_path,
+                            dst_ty,
+                            instructions,
+                        )?;
+                        instructions.push(Self::inst(
+                            Op::Store,
+                            None,
+                            None,
+                            vec![Operand::IdRef(dst_ptr), Operand::IdRef(byte_val)],
+                        ));
+                    } else {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn leaf_memcpy_side(

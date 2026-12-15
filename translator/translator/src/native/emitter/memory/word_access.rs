@@ -56,6 +56,11 @@ impl Emitter {
         extra_byte: u64,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
+        if self.raw_byte_array_root_len(raw).is_some() {
+            let result = self.fresh();
+            self.emit_raw_byte_array_integer_load(result, &LlType::Int(32), raw, extra_byte, instructions)?;
+            return Ok(result);
+        }
         let word_index = self.emit_raw_word_index(raw, extra_byte, instructions)?;
         self.emit_raw_word_load_at_index(raw, word_index, instructions)
     }
@@ -67,6 +72,11 @@ impl Emitter {
         access_align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<Word, String> {
+        if self.raw_byte_array_root_len(raw).is_some() {
+            let result = self.fresh();
+            self.emit_raw_byte_array_integer_load(result, &LlType::Int(32), raw, extra_byte, instructions)?;
+            return Ok(result);
+        }
         if !self.raw_word_access_can_use_word_index(raw, extra_byte, access_align) {
             return self.emit_raw_u32_from_unaligned_bytes(raw, extra_byte, instructions);
         }
@@ -211,6 +221,10 @@ impl Emitter {
         value: Word,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if self.raw_byte_array_root_len(raw).is_some() {
+            self.emit_raw_byte_array_integer_store(&LlType::Int(32), value, raw, extra_byte, instructions)?;
+            return Ok(());
+        }
         let word_index = self.emit_raw_word_index(raw, extra_byte, instructions)?;
         self.emit_raw_word_store_at_index(raw, word_index, value, instructions)
     }
@@ -223,6 +237,10 @@ impl Emitter {
         access_align: Option<u64>,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        if self.raw_byte_array_root_len(raw).is_some() {
+            self.emit_raw_byte_array_integer_store(&LlType::Int(32), value, raw, extra_byte, instructions)?;
+            return Ok(());
+        }
         if !self.raw_word_access_can_use_word_index(raw, extra_byte, access_align) {
             return self.emit_raw_word_store_unaligned_bytes(raw, extra_byte, value, instructions);
         }
@@ -542,6 +560,9 @@ impl Emitter {
         extra_byte: u64,
         access_align: Option<u64>,
     ) -> bool {
+        if self.raw_byte_array_root_len(raw).is_some() {
+            return false;
+        }
         self.raw_offset_aligned_to(raw, extra_byte, 4)
             || (access_align.unwrap_or(1) >= 4 && extra_byte.is_multiple_of(4))
     }

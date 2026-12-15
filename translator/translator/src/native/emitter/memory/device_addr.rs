@@ -325,6 +325,16 @@ impl Emitter {
         }
     }
 
+    fn scalar_device_elem_bytes(elem: &LlType) -> Option<u32> {
+        match elem {
+            LlType::Int(64) | LlType::Ptr(_) => Some(8),
+            LlType::Int(32) | LlType::Float => Some(4),
+            LlType::Int(16) | LlType::Half | LlType::BFloat => Some(2),
+            LlType::Int(8) => Some(1),
+            _ => None,
+        }
+    }
+
     pub(in crate::native::emitter) fn emit_device_addr_load(
         &mut self,
         result: Word,
@@ -400,54 +410,138 @@ impl Emitter {
             ),
         ];
         let mut instructions = Vec::new();
-        let ptr_ty = self.ptr_type_id(StorageClass::PhysicalStorageBuffer, ty)?;
-        let p = match self.nonwritable_psb_wrapper(ty)? {
-            Some(wrapper_ptr_ty) => {
-                let w = self.fresh();
-                instructions.push(Self::inst(
-                    Op::ConvertUToPtr,
-                    Some(wrapper_ptr_ty),
-                    Some(w),
-                    vec![Operand::IdRef(addr)],
-                ));
-                let zero = self.const_uint(0)?;
-                let p = self.fresh();
-                instructions.push(Self::inst(
-                    Op::AccessChain,
-                    Some(ptr_ty),
-                    Some(p),
-                    vec![Operand::IdRef(w), Operand::IdRef(zero)],
-                ));
-                p
-            }
-            None => {
-                let p = self.fresh();
-                instructions.push(Self::inst(
-                    Op::ConvertUToPtr,
-                    Some(ptr_ty),
-                    Some(p),
-                    vec![Operand::IdRef(addr)],
-                ));
-                p
-            }
+        let is_vector_split = if let LlType::Vector(elem, lanes) = ty {
+            *lanes > 1 && Self::scalar_device_elem_bytes(elem).is_some()
+        } else {
+            false
         };
-        let align = self.device_addr_align(ty);
-        instructions.push(Self::inst(
-            Op::Load,
-            Some(result_ty),
-            Some(loaded),
-            vec![
-                Operand::IdRef(p),
-                Operand::MemoryAccess(spirv::MemoryAccess::ALIGNED),
-                Operand::LiteralBit32(align),
-            ],
-        ));
-        instructions.push(Self::inst(
-            Op::Branch,
-            None,
-            None,
-            vec![Operand::IdRef(merge)],
-        ));
+        if is_vector_split {
+            let LlType::Vector(elem, lanes) = ty else { unreachable!() };
+            let elem_bytes = Self::scalar_device_elem_bytes(elem).unwrap();
+            let elem_ty = self.type_id(elem)?;
+            let elem_ptr_ty = self.ptr_type_id(StorageClass::PhysicalStorageBuffer, elem)?;
+            let elem_wrapper_ptr_ty = self.nonwritable_psb_wrapper(elem)?;
+            let elem_align = self.device_addr_align(elem);
+            let mut lane_vals = Vec::with_capacity(*lanes as usize);
+            for lane in 0..*lanes {
+                let lane_addr = if lane == 0 {
+                    addr
+                } else {
+                    let off = self.const_signed_int(64, i64::from(lane) * i64::from(elem_bytes))?;
+                    let sum = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::IAdd,
+                        Some(address_ty),
+                        Some(sum),
+                        vec![Operand::IdRef(addr), Operand::IdRef(off)],
+                    ));
+                    sum
+                };
+                let p_lane = match elem_wrapper_ptr_ty {
+                    Some(w_ptr_ty) => {
+                        let w = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::ConvertUToPtr,
+                            Some(w_ptr_ty),
+                            Some(w),
+                            vec![Operand::IdRef(lane_addr)],
+                        ));
+                        let zero = self.const_uint(0)?;
+                        let p = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::AccessChain,
+                            Some(elem_ptr_ty),
+                            Some(p),
+                            vec![Operand::IdRef(w), Operand::IdRef(zero)],
+                        ));
+                        p
+                    }
+                    None => {
+                        let p = self.fresh();
+                        instructions.push(Self::inst(
+                            Op::ConvertUToPtr,
+                            Some(elem_ptr_ty),
+                            Some(p),
+                            vec![Operand::IdRef(lane_addr)],
+                        ));
+                        p
+                    }
+                };
+                let lane_val = self.fresh();
+                instructions.push(Self::inst(
+                    Op::Load,
+                    Some(elem_ty),
+                    Some(lane_val),
+                    vec![
+                        Operand::IdRef(p_lane),
+                        Operand::MemoryAccess(spirv::MemoryAccess::ALIGNED),
+                        Operand::LiteralBit32(elem_align),
+                    ],
+                ));
+                lane_vals.push(Operand::IdRef(lane_val));
+            }
+            instructions.push(Self::inst(
+                Op::CompositeConstruct,
+                Some(result_ty),
+                Some(loaded),
+                lane_vals,
+            ));
+            instructions.push(Self::inst(
+                Op::Branch,
+                None,
+                None,
+                vec![Operand::IdRef(merge)],
+            ));
+        } else {
+            let ptr_ty = self.ptr_type_id(StorageClass::PhysicalStorageBuffer, ty)?;
+            let p = match self.nonwritable_psb_wrapper(ty)? {
+                Some(wrapper_ptr_ty) => {
+                    let w = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::ConvertUToPtr,
+                        Some(wrapper_ptr_ty),
+                        Some(w),
+                        vec![Operand::IdRef(addr)],
+                    ));
+                    let zero = self.const_uint(0)?;
+                    let p = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::AccessChain,
+                        Some(ptr_ty),
+                        Some(p),
+                        vec![Operand::IdRef(w), Operand::IdRef(zero)],
+                    ));
+                    p
+                }
+                None => {
+                    let p = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::ConvertUToPtr,
+                        Some(ptr_ty),
+                        Some(p),
+                        vec![Operand::IdRef(addr)],
+                    ));
+                    p
+                }
+            };
+            let align = self.device_addr_align(ty);
+            instructions.push(Self::inst(
+                Op::Load,
+                Some(result_ty),
+                Some(loaded),
+                vec![
+                    Operand::IdRef(p),
+                    Operand::MemoryAccess(spirv::MemoryAccess::ALIGNED),
+                    Operand::LiteralBit32(align),
+                ],
+            ));
+            instructions.push(Self::inst(
+                Op::Branch,
+                None,
+                None,
+                vec![Operand::IdRef(merge)],
+            ));
+        }
         self.module.functions.push(Function {
             def: Some(Self::inst(
                 Op::Function,
@@ -576,6 +670,65 @@ impl Emitter {
         raw: &RawBufferOffset,
         instructions: &mut Vec<Instruction>,
     ) -> Result<(), String> {
+        let is_vector_split = if let LlType::Vector(elem, lanes) = ty {
+            *lanes > 1 && Self::scalar_device_elem_bytes(elem).is_some()
+        } else {
+            false
+        };
+        if is_vector_split {
+            let LlType::Vector(elem, lanes) = ty else { unreachable!() };
+            let elem_bytes = Self::scalar_device_elem_bytes(elem).unwrap();
+            self.used_device_address = true;
+            let addr = self.materialize_device_address(raw, instructions)?;
+            let i64_ty = self.type_id(&LlType::Int(64))?;
+            let elem_ty = self.type_id(elem)?;
+            let elem_ptr_ty = self.ptr_type_id(StorageClass::PhysicalStorageBuffer, elem)?;
+            let elem_align = self.device_addr_align(elem);
+            for lane in 0..*lanes {
+                let lane_val = self.fresh();
+                instructions.push(Self::inst(
+                    Op::CompositeExtract,
+                    Some(elem_ty),
+                    Some(lane_val),
+                    vec![
+                        Operand::IdRef(value),
+                        Operand::LiteralBit32(lane),
+                    ],
+                ));
+                let lane_addr = if lane == 0 {
+                    addr
+                } else {
+                    let off = self.const_signed_int(64, i64::from(lane) * i64::from(elem_bytes))?;
+                    let sum = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::IAdd,
+                        Some(i64_ty),
+                        Some(sum),
+                        vec![Operand::IdRef(addr), Operand::IdRef(off)],
+                    ));
+                    sum
+                };
+                let p_lane = self.fresh();
+                instructions.push(Self::inst(
+                    Op::ConvertUToPtr,
+                    Some(elem_ptr_ty),
+                    Some(p_lane),
+                    vec![Operand::IdRef(lane_addr)],
+                ));
+                instructions.push(Self::inst(
+                    Op::Store,
+                    None,
+                    None,
+                    vec![
+                        Operand::IdRef(p_lane),
+                        Operand::IdRef(lane_val),
+                        Operand::MemoryAccess(spirv::MemoryAccess::ALIGNED),
+                        Operand::LiteralBit32(elem_align),
+                    ],
+                ));
+            }
+            return Ok(());
+        }
         self.used_device_address = true;
         let addr = self.materialize_device_address(raw, instructions)?;
         let ptr_ty = self.ptr_type_id(StorageClass::PhysicalStorageBuffer, ty)?;

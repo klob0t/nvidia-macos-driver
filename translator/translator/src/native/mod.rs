@@ -33,6 +33,7 @@ mod rewrites;
 mod vec_scalar_merge;
 mod atomic_image_format;
 mod copy_memory_logical;
+#[doc(hidden)] pub mod staging_alloca;
 mod stencil_export;
 mod punned_access_chain;
 mod short_access_chain;
@@ -103,6 +104,12 @@ fn lower_air_text_rest_inner(san_ll: &str) -> std::borrow::Cow<'_, str> {
             std::borrow::Cow::Owned(ptr_phi_load::sink_pointer_phi_loads_owned(owned))
         }
     } };
+    let lowered = match lowered {
+        std::borrow::Cow::Borrowed(borrowed) => staging_alloca::stage_bsdf_allocas(borrowed),
+        std::borrow::Cow::Owned(owned) => {
+            std::borrow::Cow::Owned(staging_alloca::stage_bsdf_allocas_owned(owned))
+        }
+    };
     match lowered {
         std::borrow::Cow::Borrowed(borrowed) => inline::forward_builder_pointer_fields(borrowed),
         std::borrow::Cow::Owned(owned) => match inline::forward_builder_pointer_fields(&owned) {
@@ -134,6 +141,7 @@ pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
             },
         )),
     )));
+    let lowered = staging_alloca::stage_bsdf_allocas_owned(lowered);
     match inline::forward_builder_pointer_fields(&lowered) {
         std::borrow::Cow::Borrowed(_) => lowered,
         std::borrow::Cow::Owned(forwarded) => forwarded,

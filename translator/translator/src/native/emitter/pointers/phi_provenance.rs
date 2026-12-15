@@ -702,14 +702,24 @@ impl Emitter {
     }
 
     pub(in crate::native::emitter) fn pointer_nullness_for_compare(
-        &self,
+        &mut self,
         value: &LlValue,
     ) -> Result<Word, String> {
         match value {
             LlValue::Zero => Err("native emitter: degenerate null pointer comparison".to_string()),
-            LlValue::Local(name) => self.pointer_nullness.get(name).copied().ok_or_else(|| {
-                format!("native emitter: pointer nullness is not tracked for {name}")
-            }),
+            LlValue::Local(name) => {
+                if let Some(id) = self.pointer_nullness.get(name).copied() {
+                    Ok(id)
+                } else if self
+                    .raw_offsets
+                    .get(name)
+                    .is_some_and(|raw| self.raw_byte_array_root_len(raw).is_some())
+                {
+                    self.const_bool(false)
+                } else {
+                    Err(format!("native emitter: pointer nullness is not tracked for {name}"))
+                }
+            }
             _ => Err("native emitter: pointer nullness comparison requires SSA value".to_string()),
         }
     }
