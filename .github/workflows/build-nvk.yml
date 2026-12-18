@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-nvk:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     env:
       NVK_FLOOR: '15.0'
