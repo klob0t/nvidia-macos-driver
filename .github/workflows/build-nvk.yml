@@ -1,0 +1,96 @@
+name: Build NVK (macOS x86_64)
+
+on:
+  push:
+    branches: ["local/3.4.1-nak-caps-test"]
+    paths: [".github/workflows/build-nvk.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build-nvk:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      NVK_FLOOR: '15.0'
+      NVK_EXTRA_PATCHES: nvk-nak-opt-caps
+      NVK_JOBS: "4"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          brew update
+          brew install meson ninja pkg-config glslang llvm spirv-llvm-translator cbindgen
+          python3 -m venv "$RUNNER_TEMP/pyvenv"
+          "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet mako pyyaml packaging
+          rustup target add x86_64-apple-darwin
+          if ! command -v bindgen >/dev/null 2>&1; then
+            cargo install --locked bindgen-cli
+          fi
+
+      - name: Prepare x86_64 sysroot (zlib)
+        run: |
+          SDK_PATH=$(xcrun --show-sdk-path)
+          mkdir -p "$RUNNER_TEMP/sysroot/lib/pkgconfig"
+          cat > "$RUNNER_TEMP/sysroot/lib/pkgconfig/zlib.pc" <<EOF
+          prefix=$SDK_PATH/usr
+          exec_prefix=\${prefix}
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: zlib
+          Description: zlib compression library (macOS SDK)
+          Version: 1.2.12
+          Libs: -lz
+          Cflags: -I\${includedir}
+          EOF
+
+      - name: Fetch Mesa and open-gpu-kernel-modules
+        run: |
+          git clone --depth 1 --branch mesa-26.3.0-rc3 https://gitlab.freedesktop.org/mesa/mesa.git "$RUNNER_TEMP/mesa-git"
+          git clone --depth 1 --branch 610.57.04 https://github.com/NVIDIA/open-gpu-kernel-modules.git "$RUNNER_TEMP/ogkm-610.57.04"
+
+      - name: Build libvulkan_nouveau.dylib
+        run: |
+          LLVM_PREFIX=$(brew --prefix llvm)
+          SPIRV_LLVM_PREFIX=$(brew --prefix spirv-llvm-translator)
+          export NVK_PATH="$RUNNER_TEMP/pyvenv/bin:$LLVM_PREFIX/bin:$SPIRV_LLVM_PREFIX/bin:$HOME/.cargo/bin"
+          export PKG_CONFIG_PATH="$SPIRV_LLVM_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          export LIBCLANG_PATH="$LLVM_PREFIX/lib"
+          export NVK_SYSROOT="$RUNNER_TEMP/sysroot"
+
+          bash build/build_nvk.sh \
+            "$RUNNER_TEMP/mesa-git" \
+            "$RUNNER_TEMP/ogkm-610.57.04" \
+            "$RUNNER_TEMP/nvk-out" \
+            3.1
+
+          cd "$RUNNER_TEMP/nvk-out"
+          shasum -a 256 libvulkan_nouveau.dylib > sha256.txt
+          vtool -show-build libvulkan_nouveau.dylib
+          otool -L libvulkan_nouveau.dylib
+
+      - name: Upload NVK build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nvk-macos-3.1
+          path: |
+            ${{ runner.temp }}/nvk-out/libvulkan_nouveau.dylib
+            ${{ runner.temp }}/nvk-out/BUILD.txt
+            ${{ runner.temp }}/nvk-out/exports.txt
+            ${{ runner.temp }}/nvk-out/sha256.txt
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nvk-macos-3.1-logs
+          path: ${{ runner.temp }}/nvk-out/*.log
+          if-no-files-found: ignore
