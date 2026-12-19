@@ -1,0 +1,68 @@
+# DRAFT, not committed or pushed. Mirrors .github/workflows/build-nvk.yml for Codemagic (Apple silicon, free tier).
+# Cross-builds x86_64 libvulkan_nouveau.dylib on an arm64 Mac, as the GitHub macos-15 job did.
+workflows:
+  build-nvk:
+    name: Build NVK (macOS x86_64, cross from arm64)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      vars:
+        NVK_FLOOR: "15.0"
+        NVK_EXTRA_PATCHES: "nvk-nak-opt-caps nvk-nak-sparse-liveness nvk-nak-to-cssa-opt"
+        NVK_JOBS: "4"
+    # No triggering block: start it by hand from the Codemagic UI, so pushes never burn free minutes.
+    scripts:
+      - name: Install build dependencies
+        script: |
+          set -euo pipefail
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install meson ninja pkg-config glslang llvm spirv-llvm-translator cbindgen
+          python3 -m venv "$CM_BUILD_DIR/../pyvenv"
+          "$CM_BUILD_DIR/../pyvenv/bin/pip" install --quiet mako pyyaml packaging
+          rustup target add x86_64-apple-darwin || true
+          if ! command -v bindgen >/dev/null 2>&1; then
+            cargo install --locked bindgen-cli
+          fi
+      - name: Prepare x86_64 sysroot (zlib)
+        script: |
+          set -euo pipefail
+          T="$CM_BUILD_DIR/../nvk-tmp"; mkdir -p "$T/sysroot/lib/pkgconfig"
+          SDK_PATH=$(xcrun --show-sdk-path)
+          cat > "$T/sysroot/lib/pkgconfig/zlib.pc" <<EOF
+          prefix=$SDK_PATH/usr
+          exec_prefix=\${prefix}
+          libdir=\${prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: zlib
+          Description: zlib compression library (macOS SDK)
+          Version: 1.2.12
+          Libs: -lz
+          Cflags: -I\${includedir}
+          EOF
+      - name: Fetch Mesa and open-gpu-kernel-modules
+        script: |
+          set -euo pipefail
+          T="$CM_BUILD_DIR/../nvk-tmp"
+          git clone --depth 1 --branch mesa-26.3.0-rc3 https://gitlab.freedesktop.org/mesa/mesa.git "$T/mesa-git"
+          git clone --depth 1 --branch 610.57.04 https://github.com/NVIDIA/open-gpu-kernel-modules.git "$T/ogkm-610.57.04"
+      - name: Build libvulkan_nouveau.dylib
+        script: |
+          set -euo pipefail
+          T="$CM_BUILD_DIR/../nvk-tmp"
+          LLVM_PREFIX=$(brew --prefix llvm)
+          SPIRV_LLVM_PREFIX=$(brew --prefix spirv-llvm-translator)
+          export NVK_PATH="$CM_BUILD_DIR/../pyvenv/bin:$LLVM_PREFIX/bin:$SPIRV_LLVM_PREFIX/bin:$HOME/.cargo/bin"
+          export PKG_CONFIG_PATH="$SPIRV_LLVM_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          export LIBCLANG_PATH="$LLVM_PREFIX/lib"
+          export NVK_SYSROOT="$T/sysroot"
+          bash build/build_nvk.sh "$T/mesa-git" "$T/ogkm-610.57.04" "$T/nvk-out" 3.1
+          mkdir -p "$CM_BUILD_DIR/out"
+          cd "$T/nvk-out"
+          shasum -a 256 libvulkan_nouveau.dylib > sha256.txt
+          vtool -show-build libvulkan_nouveau.dylib
+          otool -L libvulkan_nouveau.dylib
+          cp libvulkan_nouveau.dylib BUILD.txt exports.txt sha256.txt "$CM_BUILD_DIR/out/"
+          cp -f *.log "$CM_BUILD_DIR/out/" 2>/dev/null || true
+    artifacts:
+      - out/*
