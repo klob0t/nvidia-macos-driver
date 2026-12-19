@@ -1,4 +1,4 @@
-# DRAFT, not committed or pushed. Mirrors .github/workflows/build-nvk.yml for Codemagic (Apple silicon, free tier).
+# Mirrors .github/workflows/build-nvk.yml for Codemagic (Apple silicon, free tier).
 # Cross-builds x86_64 libvulkan_nouveau.dylib on an arm64 Mac, as the GitHub macos-15 job did.
 workflows:
   build-nvk:
@@ -19,7 +19,12 @@ workflows:
           brew install meson ninja pkg-config glslang llvm spirv-llvm-translator cbindgen
           python3 -m venv "$CM_BUILD_DIR/../pyvenv"
           "$CM_BUILD_DIR/../pyvenv/bin/pip" install --quiet mako pyyaml packaging
-          rustup target add x86_64-apple-darwin || true
+          # Codemagic Macs have no Rust preinstalled (GitHub runners do)
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add x86_64-apple-darwin
           if ! command -v bindgen >/dev/null 2>&1; then
             cargo install --locked bindgen-cli
           fi
