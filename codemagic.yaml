@@ -57,6 +57,10 @@ workflows:
           T="$CM_BUILD_DIR/../nvk-tmp"
           LLVM_PREFIX=$(brew --prefix llvm)
           SPIRV_LLVM_PREFIX=$(brew --prefix spirv-llvm-translator)
+          # pyenv shims (python3.13 etc.) exit 127 and abort meson's python probe: drop them from PATH
+          PATH=$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '/\.pyenv/' | paste -sd: -)
+          export PATH
+          ! command -v python3.13 >/dev/null 2>&1 || echo "WARN: python3.13 still on PATH: $(command -v python3.13)"
           export NVK_PATH="$CM_BUILD_DIR/../pyvenv/bin:$LLVM_PREFIX/bin:$SPIRV_LLVM_PREFIX/bin:$HOME/.cargo/bin"
           export PKG_CONFIG_PATH="$SPIRV_LLVM_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           export LIBCLANG_PATH="$LLVM_PREFIX/lib"
