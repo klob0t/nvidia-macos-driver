@@ -11,7 +11,7 @@ permissions:
 jobs:
   build-nvk:
     runs-on: macos-15-intel
-    timeout-minutes: 60
+    timeout-minutes: 180
     env:
       NVK_FLOOR: '15.0'
       NVK_EXTRA_PATCHES: nvk-nak-opt-caps
