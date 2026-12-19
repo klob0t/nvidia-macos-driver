@@ -8,7 +8,7 @@ workflows:
     environment:
       vars:
         NVK_FLOOR: "15.0"
-        NVK_EXTRA_PATCHES: "nvk-nak-opt-caps nvk-nak-sparse-liveness nvk-nak-to-cssa-opt"
+        NVK_EXTRA_PATCHES: "nvk-nak-opt-caps"
         NVK_JOBS: "4"
     # No triggering block: start it by hand from the Codemagic UI, so pushes never burn free minutes.
     scripts:
