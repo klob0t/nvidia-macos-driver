@@ -3,7 +3,6 @@ name: Build NVK (macOS x86_64)
 on:
   push:
     branches: ["local/3.4.1-nak-sparse-test"]
-    paths: [".github/workflows/build-nvk.yml"]
 
 permissions:
   contents: read
