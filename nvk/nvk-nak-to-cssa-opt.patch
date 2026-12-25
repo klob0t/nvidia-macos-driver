@@ -1,0 +1,217 @@
+diff --git a/src/nouveau/compiler/nak/to_cssa.rs b/src/nouveau/compiler/nak/to_cssa.rs
+index 0032297..cf9f0ee 100644
+--- a/src/nouveau/compiler/nak/to_cssa.rs
++++ b/src/nouveau/compiler/nak/to_cssa.rs
+@@ -7,50 +7,7 @@ use crate::liveness::{BlockLiveness, Liveness, SimpleLiveness};
+ 
+ use compiler::cfg::CFG;
+ use rustc_hash::FxHashMap;
+-use std::iter::Peekable;
+-
+-struct MergedIter<I: Iterator> {
+-    a: Peekable<I>,
+-    b: Peekable<I>,
+-}
+-
+-impl<I: Iterator> MergedIter<I> {
+-    fn new(a: I, b: I) -> Self {
+-        Self {
+-            a: a.peekable(),
+-            b: b.peekable(),
+-        }
+-    }
+-}
+-
+-impl<I: Iterator> Iterator for MergedIter<I>
+-where
+-    <I as Iterator>::Item: Ord,
+-{
+-    type Item = <I as Iterator>::Item;
+-
+-    fn next(&mut self) -> Option<<I as Iterator>::Item> {
+-        if let Some(a) = self.a.peek() {
+-            if let Some(b) = self.b.peek() {
+-                if a <= b {
+-                    self.a.next()
+-                } else {
+-                    self.b.next()
+-                }
+-            } else {
+-                self.a.next()
+-            }
+-        } else {
+-            self.b.next()
+-        }
+-    }
+-
+-    fn size_hint(&self) -> (usize, Option<usize>) {
+-        let (a_max, a_size) = self.a.size_hint();
+-        let (b_max, b_size) = self.b.size_hint();
+-        (a_max + b_max, a_size.zip(b_size).map(|(a, b)| a + b))
+-    }
+-}
++use std::cell::Cell;
+ 
+ enum CoalesceItem {
+     SSA(SSAValue),
+@@ -74,6 +31,8 @@ struct CoalesceGraph<'a> {
+     sets: Vec<CoalesceSet>,
+     ssa_node: FxHashMap<SSAValue, usize>,
+     phi_node_file: FxHashMap<Phi, (usize, RegFile)>,
++    dom_scratch: Cell<Vec<usize>>,
++    merge_scratch: Vec<usize>,
+ }
+ 
+ impl<'a> CoalesceGraph<'a> {
+@@ -84,6 +43,8 @@ impl<'a> CoalesceGraph<'a> {
+             sets: Vec::new(),
+             ssa_node: Default::default(),
+             phi_node_file: Default::default(),
++            dom_scratch: Cell::new(Vec::new()),
++            merge_scratch: Vec::new(),
+         }
+     }
+ 
+@@ -205,44 +166,127 @@ impl<'a> CoalesceGraph<'a> {
+     }
+ 
+     pub fn sets_interfere<N>(&self, a: usize, b: usize, cfg: &CFG<N>) -> bool {
+-        let a = &self.sets[a];
+-        let b = &self.sets[b];
++        if a == b {
++            return !self.sets[a].nodes.is_empty();
++        }
++
++        let a_nodes = &self.sets[a].nodes;
++        let b_nodes = &self.sets[b].nodes;
++        if a_nodes.is_empty() || b_nodes.is_empty() {
++            return false;
++        }
++
++        if a_nodes.len() == 1 || b_nodes.len() == 1 {
++            let (many, single) = if b_nodes.len() == 1 {
++                (a_nodes.as_slice(), b_nodes[0])
++            } else {
++                (b_nodes.as_slice(), a_nodes[0])
++            };
++            let k = many.partition_point(|&n| n <= single);
++            for &na in many[..k].iter().rev() {
++                if self.node_dominates(na, single, cfg) {
++                    if self.nodes_interfere(single, na) {
++                        return true;
++                    }
++                    break;
++                }
++            }
++            let mut root_a: Option<usize> = None;
++            for &na in &many[k..] {
++                if let Some(r) = root_a {
++                    if self.node_dominates(r, na, cfg) {
++                        continue;
++                    }
++                }
++                if !self.node_dominates(single, na, cfg) {
++                    return false;
++                }
++                if self.nodes_interfere(na, single) {
++                    return true;
++                }
++                root_a = Some(na);
++            }
++            return false;
++        }
+ 
+         // Stack of nodes which dominate the current node
+-        let mut dom = Vec::new();
++        let mut dom = self.dom_scratch.take();
++        dom.clear();
++
++        let (mut ia, mut ib) = (0, 0);
++        while ia < a_nodes.len() || ib < b_nodes.len() {
++            let n = if ia < a_nodes.len()
++                && (ib == b_nodes.len() || a_nodes[ia] <= b_nodes[ib])
++            {
++                let v = a_nodes[ia];
++                ia += 1;
++                v
++            } else {
++                let v = b_nodes[ib];
++                ib += 1;
++                v
++            };
+ 
+-        for n in MergedIter::new(a.nodes.iter(), b.nodes.iter()) {
+-            while let Some(p) = dom.last() {
+-                if !self.node_dominates(*p, *n, cfg) {
++            while let Some(&p) = dom.last() {
++                if !self.node_dominates(p, n, cfg) {
+                     dom.pop();
+                 } else {
+                     break;
+                 }
+             }
+ 
+-            if let Some(p) = dom.last() {
+-                if self.nodes_interfere(*n, *p) {
++            if let Some(&p) = dom.last() {
++                if self.nodes[n].set != self.nodes[p].set
++                    && self.nodes_interfere(n, p)
++                {
++                    self.dom_scratch.set(dom);
+                     return true;
+                 }
+             }
+ 
+-            dom.push(*n);
++            dom.push(n);
+         }
+ 
++        self.dom_scratch.set(dom);
+         false
+     }
+ 
+     pub fn sets_merge(&mut self, a: usize, b: usize) -> usize {
+-        let a_nodes = std::mem::take(&mut self.sets[a].nodes);
++        if a == b {
++            return a;
++        }
+         let b_nodes = std::mem::take(&mut self.sets[b].nodes);
+-        let nodes = MergedIter::new(a_nodes.into_iter(), b_nodes.into_iter());
++        if b_nodes.len() == 1 {
++            let nb = b_nodes[0];
++            self.nodes[nb].set = a;
++            let a_nodes = &mut self.sets[a].nodes;
++            let pos = a_nodes.partition_point(|&n| n <= nb);
++            a_nodes.insert(pos, nb);
++            return a;
++        }
+ 
+-        self.sets[a].nodes = nodes
+-            .inspect(|&n| {
++        let a_nodes = &self.sets[a].nodes;
++        self.merge_scratch.clear();
++        self.merge_scratch.reserve(a_nodes.len() + b_nodes.len());
++        let (mut ia, mut ib) = (0, 0);
++        while ia < a_nodes.len() && ib < b_nodes.len() {
++            if a_nodes[ia] <= b_nodes[ib] {
++                self.merge_scratch.push(a_nodes[ia]);
++                ia += 1;
++            } else {
++                let n = b_nodes[ib];
++                ib += 1;
+                 self.nodes[n].set = a;
+-            })
+-            .collect();
++                self.merge_scratch.push(n);
++            }
++        }
++        self.merge_scratch.extend_from_slice(&a_nodes[ia..]);
++        for &n in &b_nodes[ib..] {
++            self.nodes[n].set = a;
++            self.merge_scratch.push(n);
++        }
+ 
++        std::mem::swap(&mut self.sets[a].nodes, &mut self.merge_scratch);
+         a
+     }
+ 

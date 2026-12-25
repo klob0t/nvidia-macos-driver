@@ -1,0 +1,984 @@
+diff --git a/src/nouveau/compiler/nak/liveness.rs b/src/nouveau/compiler/nak/liveness.rs
+index de87d99..627bd89 100644
+--- a/src/nouveau/compiler/nak/liveness.rs
++++ b/src/nouveau/compiler/nak/liveness.rs
+@@ -3,9 +3,9 @@
+ 
+ use crate::ir::*;
+ 
+-use compiler::bitset::BitSet;
+ use compiler::dataflow::BackwardDataflow;
+-use rustc_hash::{FxHashMap, FxHashSet};
++use rustc_hash::FxHashSet;
++use std::cell::Cell;
+ use std::cmp::{max, min, Ord, Ordering};
+ 
+ #[derive(Clone, Default)]
+@@ -184,6 +184,110 @@ pub trait BlockLiveness {
+     }
+ }
+ 
++struct DenseLiveSet<'a> {
++    bits: &'a mut [u8],
++    counts: PerRegFile<u32>,
++    list: &'a mut Vec<SSAValue>,
++}
++
++impl<'a> DenseLiveSet<'a> {
++    fn insert(&mut self, ssa: SSAValue) -> bool {
++        let idx = ssa.idx() as usize;
++        if self.bits[idx] == 0 {
++            self.bits[idx] = 1;
++            self.counts[ssa.file()] += 1;
++            self.list.push(ssa);
++            true
++        } else {
++            false
++        }
++    }
++
++    fn contains(&self, ssa: &SSAValue) -> bool {
++        self.bits[ssa.idx() as usize] != 0
++    }
++
++    fn count(&self, file: RegFile) -> u32 {
++        self.counts[file]
++    }
++
++    fn remove(&mut self, ssa: &SSAValue) -> bool {
++        let idx = ssa.idx() as usize;
++        if self.bits[idx] != 0 {
++            self.bits[idx] = 0;
++            self.counts[ssa.file()] -= 1;
++            true
++        } else {
++            false
++        }
++    }
++
++    fn finish_block(&mut self) -> Vec<SSAValue> {
++        let mut out = Vec::new();
++        for ssa in self.list.drain(..) {
++            let idx = ssa.idx() as usize;
++            if self.bits[idx] != 0 {
++                self.bits[idx] = 0;
++                out.push(ssa);
++            }
++        }
++        self.counts = Default::default();
++        out
++    }
++
++    fn insert_instr_top_down<L: BlockLiveness>(
++        &mut self,
++        ip: usize,
++        instr: &Instr,
++        bl: &L,
++    ) -> PerRegFile<u32> {
++        // Vector destinations go live before sources are killed.  Even
++        // in the case where the destination is immediately killed, it
++        // still may contribute to pressure temporarily.
++        for dst in instr.dsts() {
++            if let Dst::SSA(vec) = dst {
++                if vec.comps() > 1 {
++                    for ssa in vec.iter() {
++                        self.insert(*ssa);
++                    }
++                }
++            }
++        }
++
++        let after_dsts_live = self.counts;
++
++        instr.for_each_ssa_use(|ssa| {
++            if !bl.is_live_after_ip(ssa, ip) {
++                self.remove(ssa);
++            }
++        });
++
++        // Scalar destinations are allocated last
++        for dst in instr.dsts() {
++            if let Dst::SSA(vec) = dst {
++                if vec.comps() == 1 {
++                    self.insert(vec[0]);
++                }
++            }
++        }
++
++        let max_live = PerRegFile::new_with(|file| {
++            max(self.counts[file], after_dsts_live[file])
++        });
++
++        // It's possible (but unlikely) that a destination is immediately
++        // killed. Remove any which are killed by this instruction.
++        instr.for_each_ssa_def(|ssa| {
++            debug_assert!(self.contains(ssa));
++            if !bl.is_live_after_ip(ssa, ip) {
++                self.remove(ssa);
++            }
++        });
++
++        max_live
++    }
++}
++
+ pub trait Liveness {
+     type PerBlock: BlockLiveness;
+ 
+@@ -191,18 +295,25 @@ pub trait Liveness {
+ 
+     fn calc_max_live(&self, f: &Function) -> PerRegFile<u32> {
+         let mut max_live: PerRegFile<u32> = Default::default();
+-        let mut block_live_out: Vec<LiveSet> = Vec::new();
++        let mut live_bits = vec![0_u8; f.ssa_alloc.max_idx() as usize];
++        let mut live_list: Vec<SSAValue> = Vec::new();
++        let mut block_live_out: Vec<Vec<SSAValue>> =
++            Vec::with_capacity(f.blocks.len());
+ 
+         for (bb_idx, bb) in f.blocks.iter().enumerate() {
+             let bl = self.block_live(bb_idx);
+ 
+-            let mut live = LiveSet::new();
++            let mut live = DenseLiveSet {
++                bits: &mut live_bits,
++                counts: Default::default(),
++                list: &mut live_list,
++            };
+ 
+             // Predecessors are added block order so we can just grab the first
+             // one (if any) and it will be a block we've processed.
+             if let Some(pred_idx) = f.blocks.pred_indices(bb_idx).first() {
+                 let pred_out = &block_live_out[*pred_idx];
+-                for ssa in pred_out.iter() {
++                for ssa in pred_out {
+                     if bl.is_live_in(ssa) {
+                         live.insert(*ssa);
+                     }
+@@ -226,43 +337,191 @@ pub trait Liveness {
+             }
+ 
+             assert!(block_live_out.len() == bb_idx);
+-            block_live_out.push(live);
++            block_live_out.push(live.finish_block());
+         }
+ 
+         max_live
+     }
+ }
+ 
++#[derive(Default, Clone, PartialEq, Eq)]
++struct SparseSSASet(Vec<(u32, u64)>);
++
++impl SparseSSASet {
++    fn from_unsorted(mut v: Vec<u32>) -> Self {
++        if v.is_empty() {
++            return Self(Vec::new());
++        }
++        v.sort_unstable();
++        let mut out: Vec<(u32, u64)> = Vec::new();
++        for idx in v {
++            let w = idx >> 6;
++            let bit = 1_u64 << (idx & 63);
++            if let Some(last) = out.last_mut() {
++                if last.0 == w {
++                    last.1 |= bit;
++                    continue;
++                }
++            }
++            out.push((w, bit));
++        }
++        Self(out)
++    }
++
++    fn contains(&self, ssa: SSAValue) -> bool {
++        let idx = ssa.idx();
++        let w = idx >> 6;
++        let bit = 1_u64 << (idx & 63);
++        if let Ok(i) = self.0.binary_search_by_key(&w, |&(word, _)| word) {
++            (self.0[i].1 & bit) != 0
++        } else {
++            false
++        }
++    }
++
++    fn union_with_diff(
++        &mut self,
++        live_out: &Self,
++        uses: &Self,
++        defs: &Self,
++        scratch: &mut Vec<(u32, u64)>,
++    ) -> bool {
++        scratch.clear();
++        let a = &live_out.0;
++        let b = &uses.0;
++        let d = &defs.0;
++        let (mut ia, mut ib, mut id) = (0, 0, 0);
++
++        while ia < a.len() || ib < b.len() {
++            let (w, mut mask) = if ia < a.len() && (ib == b.len() || a[ia].0 < b[ib].0) {
++                let e = a[ia];
++                ia += 1;
++                e
++            } else if ib < b.len() && (ia == a.len() || b[ib].0 < a[ia].0) {
++                let e = b[ib];
++                ib += 1;
++                e
++            } else {
++                let e = (a[ia].0, a[ia].1 | b[ib].1);
++                ia += 1;
++                ib += 1;
++                e
++            };
++
++            while id < d.len() && d[id].0 < w {
++                id += 1;
++            }
++            if id < d.len() && d[id].0 == w {
++                mask &= !d[id].1;
++                id += 1;
++            }
++            if mask != 0 {
++                scratch.push((w, mask));
++            }
++        }
++
++        if self.0.is_empty() {
++            if scratch.is_empty() {
++                return false;
++            }
++            std::mem::swap(&mut self.0, scratch);
++            return true;
++        }
++
++        if scratch.is_empty() || self.0 == *scratch {
++            return false;
++        }
++
++        let mut changed = false;
++        let mut merged = Vec::with_capacity(self.0.len().max(scratch.len()));
++        let (mut is, mut it) = (0, 0);
++        while is < self.0.len() && it < scratch.len() {
++            match self.0[is].0.cmp(&scratch[it].0) {
++                Ordering::Less => {
++                    merged.push(self.0[is]);
++                    is += 1;
++                }
++                Ordering::Greater => {
++                    merged.push(scratch[it]);
++                    changed = true;
++                    it += 1;
++                }
++                Ordering::Equal => {
++                    let m = self.0[is].1 | scratch[it].1;
++                    if m != self.0[is].1 {
++                        changed = true;
++                    }
++                    merged.push((self.0[is].0, m));
++                    is += 1;
++                    it += 1;
++                }
++            }
++        }
++        merged.extend_from_slice(&self.0[is..]);
++        if it < scratch.len() {
++            changed = true;
++            merged.extend_from_slice(&scratch[it..]);
++        }
++        self.0 = merged;
++        changed
++    }
++
++    fn union_assign(&mut self, other: &Self, scratch: &mut Vec<(u32, u64)>) {
++        if other.0.is_empty() || self.0 == other.0 {
++            return;
++        }
++        if self.0.is_empty() {
++            self.0.extend_from_slice(&other.0);
++            return;
++        }
++        scratch.clear();
++        scratch.reserve(self.0.len().max(other.0.len()));
++        let (mut ia, mut ib) = (0, 0);
++        while ia < self.0.len() && ib < other.0.len() {
++            match self.0[ia].0.cmp(&other.0[ib].0) {
++                Ordering::Less => {
++                    scratch.push(self.0[ia]);
++                    ia += 1;
++                }
++                Ordering::Greater => {
++                    scratch.push(other.0[ib]);
++                    ib += 1;
++                }
++                Ordering::Equal => {
++                    scratch.push((self.0[ia].0, self.0[ia].1 | other.0[ib].1));
++                    ia += 1;
++                    ib += 1;
++                }
++            }
++        }
++        scratch.extend_from_slice(&self.0[ia..]);
++        scratch.extend_from_slice(&other.0[ib..]);
++        std::mem::swap(&mut self.0, scratch);
++    }
++}
++
+ #[derive(Default)]
+ pub struct SimpleBlockLiveness {
+-    defs: BitSet<SSAValue>,
+-    uses: BitSet<SSAValue>,
+-    last_use: FxHashMap<SSAValue, usize>,
+-    live_in: BitSet<SSAValue>,
+-    live_out: BitSet<SSAValue>,
++    last_use: Vec<(u32, u32)>,
++    live_in: SparseSSASet,
++    live_out: SparseSSASet,
+ }
+ 
+ impl SimpleBlockLiveness {
+     fn new() -> Self {
+         Default::default()
+     }
+-
+-    fn add_def(&mut self, ssa: SSAValue) {
+-        self.defs.insert(ssa);
+-    }
+-
+-    fn add_use(&mut self, ssa: SSAValue, ip: usize) {
+-        self.uses.insert(ssa);
+-        self.last_use.insert(ssa, ip);
+-    }
+ }
+ 
+ impl BlockLiveness for SimpleBlockLiveness {
+     fn is_live_after_ip(&self, val: &SSAValue, ip: usize) -> bool {
+         if self.live_out.contains(*val) {
+             true
+-        } else if let Some(last_use_ip) = self.last_use.get(val) {
+-            *last_use_ip > ip
++        } else if let Ok(i) = self
++            .last_use
++            .binary_search_by_key(&val.idx(), |&(idx, _)| idx)
++        {
++            (self.last_use[i].1 as usize) > ip
+         } else {
+             false
+         }
+@@ -278,50 +537,69 @@ impl BlockLiveness for SimpleBlockLiveness {
+ }
+ 
+ pub struct SimpleLiveness {
+-    ssa_block_ip: FxHashMap<SSAValue, (usize, usize)>,
++    ssa_block_ip: Vec<(u32, u32)>,
+     blocks: Vec<SimpleBlockLiveness>,
+ }
+ 
+ impl SimpleLiveness {
+     pub fn for_function(func: &Function) -> SimpleLiveness {
+         let mut l = SimpleLiveness {
+-            ssa_block_ip: Default::default(),
+-            blocks: Vec::new(),
++            ssa_block_ip: vec![(u32::MAX, u32::MAX); func.ssa_alloc.max_idx() as usize],
++            blocks: Vec::with_capacity(func.blocks.len()),
+         };
++        let mut block_defs_uses: Vec<(SparseSSASet, SparseSSASet)> =
++            Vec::with_capacity(func.blocks.len());
+ 
+         for (bi, b) in func.blocks.iter().enumerate() {
+             let mut bl = SimpleBlockLiveness::new();
++            let mut defs = Vec::new();
++            let mut uses = Vec::new();
++            let mut last_use_raw: Vec<(u32, u32)> = Vec::new();
+ 
+             for (ip, instr) in b.instrs.iter().enumerate() {
+                 instr.for_each_ssa_use(|ssa| {
+-                    bl.add_use(*ssa, ip);
++                    uses.push(ssa.idx());
++                    last_use_raw.push((ssa.idx(), ip as u32));
+                 });
+                 instr.for_each_ssa_def(|ssa| {
+-                    l.ssa_block_ip.insert(*ssa, (bi, ip));
+-                    bl.add_def(*ssa);
++                    l.ssa_block_ip[ssa.idx() as usize] = (bi as u32, ip as u32);
++                    defs.push(ssa.idx());
+                 });
+             }
+ 
++            last_use_raw.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
++            last_use_raw.dedup_by_key(|x| x.0);
++            bl.last_use = last_use_raw;
++
+             l.blocks.push(bl);
++            block_defs_uses.push((
++                SparseSSASet::from_unsorted(defs),
++                SparseSSASet::from_unsorted(uses),
++            ));
+         }
+         assert!(l.blocks.len() == func.blocks.len());
+ 
+-        let mut live_in: Vec<BitSet<SSAValue>> =
++        let mut live_in: Vec<SparseSSASet> =
+             (0..func.blocks.len()).map(|_| Default::default()).collect();
+-        let mut live_out: Vec<BitSet<SSAValue>> =
++        let mut live_out: Vec<SparseSSASet> =
+             (0..func.blocks.len()).map(|_| Default::default()).collect();
++        let scratch_cell = Cell::new(Vec::new());
+         BackwardDataflow {
+             cfg: &func.blocks,
+             block_in: &mut live_in[..],
+             block_out: &mut live_out[..],
+             transfer: |block_idx, _, live_in, live_out| {
+-                let bl = &l.blocks[block_idx];
+-                live_in.union_with(
+-                    (live_out.s(..) | bl.uses.s(..)) - bl.defs.s(..),
+-                )
++                let (defs, uses) = &block_defs_uses[block_idx];
++                let mut scratch = scratch_cell.take();
++                let changed =
++                    live_in.union_with_diff(live_out, uses, defs, &mut scratch);
++                scratch_cell.set(scratch);
++                changed
+             },
+             join: |live_out, succ_live_in| {
+-                *live_out |= succ_live_in.s(..);
++                let mut scratch = scratch_cell.take();
++                live_out.union_assign(succ_live_in, &mut scratch);
++                scratch_cell.set(scratch);
+             },
+         }
+         .solve();
+@@ -342,7 +620,9 @@ impl SimpleLiveness {
+ 
+ impl SimpleLiveness {
+     pub fn def_block_ip(&self, ssa: &SSAValue) -> (usize, usize) {
+-        *self.ssa_block_ip.get(ssa).unwrap()
++        let (b, ip) = self.ssa_block_ip[ssa.idx() as usize];
++        debug_assert_ne!(b, u32::MAX);
++        (b as usize, ip as usize)
+     }
+ 
+     pub fn interferes(&self, a: &SSAValue, b: &SSAValue) -> bool {
+@@ -365,84 +645,125 @@ impl Liveness for SimpleLiveness {
+     }
+ }
+ 
+-struct SSAUseDef {
++#[derive(Clone, Copy)]
++struct NextUseLocalEntry {
++    ssa: SSAValue,
+     defined: bool,
+-    uses: Vec<usize>,
+-}
+-
+-impl SSAUseDef {
+-    fn add_def(&mut self) {
+-        self.defined = true;
+-    }
+-
+-    fn add_in_block_use(&mut self, use_ip: usize) {
+-        self.uses.push(use_ip);
+-    }
+-
+-    fn add_successor_use(
+-        &mut self,
+-        num_block_instrs: usize,
+-        use_ip: usize,
+-    ) -> bool {
+-        // IPs are relative to the start of their block
+-        let use_ip = num_block_instrs + use_ip;
+-
+-        if let Some(last_use_ip) = self.uses.last_mut() {
+-            if *last_use_ip < num_block_instrs {
+-                // We've never seen a successor use before
+-                self.uses.push(use_ip);
+-                true
+-            } else if *last_use_ip > use_ip {
+-                // Otherwise, we want the minimum next use
+-                *last_use_ip = use_ip;
+-                true
+-            } else {
+-                false
+-            }
+-        } else {
+-            self.uses.push(use_ip);
+-            true
+-        }
+-    }
++    uses_start: u32,
++    uses_end: u32,
+ }
+ 
+ pub struct NextUseBlockLiveness {
+     num_instrs: usize,
+-    ssa_map: FxHashMap<SSAValue, SSAUseDef>,
++    uses_arena: Vec<u32>,
++    local_entries: Vec<NextUseLocalEntry>,
++    live_out: Vec<(SSAValue, u32)>,
+ }
+ 
+ impl NextUseBlockLiveness {
+-    fn new(num_instrs: usize) -> Self {
+-        Self {
+-            num_instrs: num_instrs,
+-            ssa_map: Default::default(),
++    fn from_raw(
++        num_instrs: usize,
++        raw_uses: &mut Vec<(SSAValue, u32)>,
++        raw_defs: &mut Vec<SSAValue>,
++    ) -> Self {
++        raw_uses.sort_unstable_by_key(|&(ssa, ip)| (ssa.idx(), ip));
++        raw_defs.sort_unstable_by_key(|ssa| ssa.idx());
++        raw_defs.dedup_by_key(|ssa| ssa.idx());
++
++        let mut uses_arena = Vec::with_capacity(raw_uses.len());
++        let mut local_entries = Vec::new();
++
++        let mut iu = 0;
++        let mut id = 0;
++        while iu < raw_uses.len() || id < raw_defs.len() {
++            let next_u = raw_uses.get(iu).map(|(s, _)| s.idx());
++            let next_d = raw_defs.get(id).map(|s| s.idx());
++            let (ssa, defined, has_uses) = match (next_u, next_d) {
++                (Some(u), Some(d)) => match u.cmp(&d) {
++                    Ordering::Less => (raw_uses[iu].0, false, true),
++                    Ordering::Greater => {
++                        let s = raw_defs[id];
++                        id += 1;
++                        (s, true, false)
++                    }
++                    Ordering::Equal => {
++                        let s = raw_uses[iu].0;
++                        id += 1;
++                        (s, true, true)
++                    }
++                },
++                (Some(_), None) => (raw_uses[iu].0, false, true),
++                (None, Some(_)) => {
++                    let s = raw_defs[id];
++                    id += 1;
++                    (s, true, false)
++                }
++                (None, None) => unreachable!(),
++            };
++
++            let uses_start = uses_arena.len() as u32;
++            if has_uses {
++                let target_idx = ssa.idx();
++                let mut prev_ip = u32::MAX;
++                while iu < raw_uses.len() && raw_uses[iu].0.idx() == target_idx {
++                    let ip = raw_uses[iu].1;
++                    if ip != prev_ip {
++                        uses_arena.push(ip);
++                        prev_ip = ip;
++                    }
++                    iu += 1;
++                }
++            }
++            let uses_end = uses_arena.len() as u32;
++
++            local_entries.push(NextUseLocalEntry {
++                ssa,
++                defined,
++                uses_start,
++                uses_end,
++            });
+         }
+-    }
+ 
+-    fn entry_mut(&mut self, ssa: SSAValue) -> &mut SSAUseDef {
+-        self.ssa_map.entry(ssa).or_insert_with(|| SSAUseDef {
+-            defined: false,
+-            uses: Vec::new(),
+-        })
++        Self {
++            num_instrs,
++            uses_arena,
++            local_entries,
++            live_out: Vec::new(),
++        }
+     }
+ 
+-    fn add_def(&mut self, ssa: SSAValue) {
+-        self.entry_mut(ssa).add_def();
++    fn find_local(&self, val: &SSAValue) -> Option<&NextUseLocalEntry> {
++        self.local_entries
++            .binary_search_by_key(&val.idx(), |e| e.ssa.idx())
++            .ok()
++            .map(|i| &self.local_entries[i])
+     }
+ 
+-    fn add_use(&mut self, ssa: SSAValue, ip: usize) {
+-        self.entry_mut(ssa).add_in_block_use(ip);
++    fn find_live_out(&self, val: &SSAValue) -> Option<u32> {
++        self.live_out
++            .binary_search_by_key(&val.idx(), |(s, _)| s.idx())
++            .ok()
++            .map(|i| self.live_out[i].1)
+     }
+ 
+     /// Returns an iterator over all the values which are live-in to this block
+     pub fn iter_live_in(&self) -> impl Iterator<Item = &SSAValue> {
+-        self.ssa_map.iter().filter_map(|(ssa, entry)| {
+-            if entry.defined || entry.uses.is_empty() {
+-                None
+-            } else {
+-                Some(ssa)
+-            }
+-        })
++        self.local_entries
++            .iter()
++            .filter_map(|entry| {
++                if entry.defined {
++                    None
++                } else {
++                    Some(&entry.ssa)
++                }
++            })
++            .chain(self.live_out.iter().filter_map(move |(ssa, _)| {
++                if self.find_local(ssa).is_some() {
++                    None
++                } else {
++                    Some(ssa)
++                }
++            }))
+     }
+ 
+     /// Returns the IP of the first use of @val
+@@ -452,11 +773,13 @@ impl NextUseBlockLiveness {
+     /// this block.  If @val is not used in this block and is not live-out, None
+     /// is returned.
+     pub fn first_use(&self, val: &SSAValue) -> Option<usize> {
+-        if let Some(entry) = self.ssa_map.get(val) {
+-            entry.uses.first().cloned()
+-        } else {
+-            None
++        if let Some(entry) = self.find_local(val) {
++            if entry.uses_start < entry.uses_end {
++                return Some(self.uses_arena[entry.uses_start as usize] as usize);
++            }
+         }
++        self.find_live_out(val)
++            .map(|out_ip| self.num_instrs + out_ip as usize)
+     }
+ 
+     /// Returns the IP of the first use of @val which is greater than or equal
+@@ -469,49 +792,97 @@ impl NextUseBlockLiveness {
+         val: &SSAValue,
+         ip: usize,
+     ) -> Option<usize> {
+-        if let Some(entry) = self.ssa_map.get(val) {
+-            let i = entry.uses.partition_point(|u| *u < ip);
+-            if i < entry.uses.len() {
+-                Some(entry.uses[i])
+-            } else {
+-                None
++        if let Some(entry) = self.find_local(val) {
++            let in_block =
++                &self.uses_arena[entry.uses_start as usize..entry.uses_end as usize];
++            let i = in_block.partition_point(|&u| (u as usize) < ip);
++            if i < in_block.len() {
++                return Some(in_block[i] as usize);
++            }
++        }
++        if let Some(out_ip) = self.find_live_out(val) {
++            let succ_use = self.num_instrs + out_ip as usize;
++            if succ_use >= ip {
++                return Some(succ_use);
+             }
+-        } else {
+-            None
+         }
++        None
+     }
+ }
+ 
+ impl BlockLiveness for NextUseBlockLiveness {
+     fn is_live_after_ip(&self, val: &SSAValue, ip: usize) -> bool {
+-        if let Some(entry) = self.ssa_map.get(val) {
+-            if let Some(last_use_ip) = entry.uses.last() {
+-                *last_use_ip > ip
+-            } else {
+-                false
++        if let Some(out_ip) = self.find_live_out(val) {
++            return self.num_instrs + out_ip as usize > ip;
++        }
++        if let Some(entry) = self.find_local(val) {
++            if entry.uses_start < entry.uses_end {
++                return self.uses_arena[entry.uses_end as usize - 1] as usize > ip;
+             }
+-        } else {
+-            false
+         }
++        false
+     }
+ 
+     fn is_live_in(&self, val: &SSAValue) -> bool {
+-        if let Some(entry) = self.ssa_map.get(val) {
+-            !entry.defined && !entry.uses.is_empty()
++        if let Some(entry) = self.find_local(val) {
++            !entry.defined
+         } else {
+-            false
++            self.find_live_out(val).is_some()
+         }
+     }
+ 
+     fn is_live_out(&self, val: &SSAValue) -> bool {
+-        if let Some(entry) = self.ssa_map.get(val) {
+-            if let Some(last_use_ip) = entry.uses.last() {
+-                *last_use_ip >= self.num_instrs
+-            } else {
+-                false
++        self.find_live_out(val).is_some()
++    }
++}
++
++#[inline]
++fn next_succ_live_in(
++    il: &mut usize,
++    io: &mut usize,
++    local: &[NextUseLocalEntry],
++    out: &[(SSAValue, u32)],
++    uses_arena: &[u32],
++    num_instrs: u32,
++) -> Option<(SSAValue, u32)> {
++    loop {
++        match (local.get(*il), out.get(*io)) {
++            (Some(el), Some(&(so, ip))) => match el.ssa.idx().cmp(&so.idx()) {
++                Ordering::Less => {
++                    *il += 1;
++                    if !el.defined {
++                        return Some((
++                            el.ssa,
++                            uses_arena[el.uses_start as usize],
++                        ));
++                    }
++                }
++                Ordering::Greater => {
++                    *io += 1;
++                    return Some((so, num_instrs + ip));
++                }
++                Ordering::Equal => {
++                    *il += 1;
++                    *io += 1;
++                    if !el.defined {
++                        return Some((
++                            el.ssa,
++                            uses_arena[el.uses_start as usize],
++                        ));
++                    }
++                }
++            },
++            (Some(el), None) => {
++                *il += 1;
++                if !el.defined {
++                    return Some((el.ssa, uses_arena[el.uses_start as usize]));
++                }
+             }
+-        } else {
+-            false
++            (None, Some(&(so, ip))) => {
++                *io += 1;
++                return Some((so, num_instrs + ip));
++            }
++            (None, None) => return None,
+         }
+     }
+ }
+@@ -531,64 +902,172 @@ impl NextUseLiveness {
+         func: &Function,
+         files: &RegFileSet,
+     ) -> NextUseLiveness {
+-        let mut blocks = Vec::new();
++        let mut blocks = Vec::with_capacity(func.blocks.len());
++        let mut raw_uses = Vec::new();
++        let mut raw_defs = Vec::new();
+         for (bi, b) in func.blocks.iter().enumerate() {
+-            let mut bl = NextUseBlockLiveness::new(b.instrs.len());
++            raw_uses.clear();
++            raw_defs.clear();
+ 
+             for (ip, instr) in b.instrs.iter().enumerate() {
+                 instr.for_each_ssa_use(|ssa| {
+                     if files.contains(ssa.file()) {
+-                        bl.add_use(*ssa, ip);
++                        raw_uses.push((*ssa, ip as u32));
+                     }
+                 });
+ 
+                 instr.for_each_ssa_def(|ssa| {
+                     if files.contains(ssa.file()) {
+-                        bl.add_def(*ssa);
++                        raw_defs.push(*ssa);
+                     }
+                 });
+             }
+ 
+             debug_assert!(bi == blocks.len());
+-            blocks.push(bl);
++            blocks.push(NextUseBlockLiveness::from_raw(
++                b.instrs.len(),
++                &mut raw_uses,
++                &mut raw_defs,
++            ));
+         }
+ 
+-        let mut live_out: Vec<FxHashMap<SSAValue, usize>> =
+-            (0..func.blocks.len()).map(|_| Default::default()).collect();
++        let mut live_out: Vec<Vec<(SSAValue, u32)>> =
++            (0..func.blocks.len()).map(|_| Vec::new()).collect();
++        let scratch_out_cell: Cell<Vec<(SSAValue, u32)>> =
++            Cell::new(Vec::new());
+         BackwardDataflow {
+             cfg: &func.blocks,
+             block_in: &mut blocks[..],
+             block_out: &mut live_out[..],
+             transfer: |_block_idx, _block, live_in, live_out| {
+-                let num_instrs = live_in.num_instrs;
+-                let mut changed = false;
++                if live_out.is_empty() || live_in.live_out == *live_out {
++                    return false;
++                }
+ 
+-                for (&ssa, &first_use_ip) in live_out.iter() {
+-                    changed |= live_in
+-                        .entry_mut(ssa)
+-                        .add_successor_use(num_instrs, first_use_ip);
++                let mut changed = false;
++                let old = &live_in.live_out;
++                let local = &live_in.local_entries;
++                let (mut io, mut il) = (0, 0);
++                for &(ssa, new_ip) in live_out.iter() {
++                    let idx = ssa.idx();
++                    while io < old.len() && old[io].0.idx() < idx {
++                        io += 1;
++                    }
++                    let is_worse = if io < old.len() && old[io].0.idx() == idx {
++                        let old_ip = old[io].1;
++                        io += 1;
++                        new_ip < old_ip
++                    } else {
++                        true
++                    };
++                    if is_worse {
++                        while il < local.len() && local[il].ssa.idx() < idx {
++                            il += 1;
++                        }
++                        if il >= local.len() || local[il].ssa.idx() != idx {
++                            changed = true;
++                            break;
++                        }
++                    }
+                 }
++
++                live_in.live_out.clear();
++                live_in.live_out.reserve(live_out.len());
++                live_in.live_out.extend_from_slice(live_out);
+                 changed
+             },
+             join: |live_out, succ_live_in| {
+-                if live_out.capacity() == 0 {
+-                    live_out.reserve(succ_live_in.ssa_map.len());
++                let local = &succ_live_in.local_entries;
++                let out = &succ_live_in.live_out;
++                let num_instrs = succ_live_in.num_instrs as u32;
++                let (mut il, mut io) = (0, 0);
++
++                if live_out.is_empty() {
++                    live_out.reserve(local.len() + out.len());
++                    while let Some(entry) = next_succ_live_in(
++                        &mut il,
++                        &mut io,
++                        local,
++                        out,
++                        &succ_live_in.uses_arena,
++                        num_instrs,
++                    ) {
++                        live_out.push(entry);
++                    }
++                    return;
+                 }
+ 
+-                for (&ssa, entry) in succ_live_in.ssa_map.iter() {
+-                    if entry.defined {
+-                        continue;
+-                    }
++                let mut scratch = scratch_out_cell.take();
++                scratch.clear();
++                let needed = live_out.len() + local.len() + out.len();
++                if scratch.capacity() < needed {
++                    scratch.reserve(needed);
++                }
+ 
+-                    let Some(&first_use_ip) = entry.uses.first() else {
+-                        continue;
++                let a = live_out.as_slice();
++                let mut ia = 0;
++                let mut next_b = next_succ_live_in(
++                    &mut il,
++                    &mut io,
++                    local,
++                    out,
++                    &succ_live_in.uses_arena,
++                    num_instrs,
++                );
++                while ia < a.len() {
++                    let Some((sb, ub)) = next_b else {
++                        scratch.extend_from_slice(&a[ia..]);
++                        break;
+                     };
++                    let (sa, ua) = a[ia];
++                    match sa.idx().cmp(&sb.idx()) {
++                        Ordering::Less => {
++                            scratch.push((sa, ua));
++                            ia += 1;
++                        }
++                        Ordering::Greater => {
++                            scratch.push((sb, ub));
++                            next_b = next_succ_live_in(
++                                &mut il,
++                                &mut io,
++                                local,
++                                out,
++                                &succ_live_in.uses_arena,
++                                num_instrs,
++                            );
++                        }
++                        Ordering::Equal => {
++                            scratch.push((sa, min(ua, ub)));
++                            ia += 1;
++                            next_b = next_succ_live_in(
++                                &mut il,
++                                &mut io,
++                                local,
++                                out,
++                                &succ_live_in.uses_arena,
++                                num_instrs,
++                            );
++                        }
++                    }
++                }
++                while let Some((sb, ub)) = next_b {
++                    scratch.push((sb, ub));
++                    next_b = next_succ_live_in(
++                        &mut il,
++                        &mut io,
++                        local,
++                        out,
++                        &succ_live_in.uses_arena,
++                        num_instrs,
++                    );
++                }
+ 
+-                    live_out
+-                        .entry(ssa)
+-                        .and_modify(|val| *val = min(*val, first_use_ip))
+-                        .or_insert(first_use_ip);
++                if scratch != *live_out {
++                    live_out.clear();
++                    live_out.reserve(scratch.len());
++                    live_out.extend_from_slice(&scratch);
+                 }
++                scratch_out_cell.set(scratch);
+             },
+         }
+         .solve();

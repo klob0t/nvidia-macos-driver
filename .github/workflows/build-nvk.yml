@@ -2,7 +2,7 @@ name: Build NVK (macOS x86_64)
 
 on:
   push:
-    branches: ["local/3.4.1-nak-caps-test"]
+    branches: ["local/3.4.1-nak-sparse-test"]
     paths: [".github/workflows/build-nvk.yml"]
 
 permissions:
@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   build-nvk:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 180
     env:
       NVK_FLOOR: '15.0'
-      NVK_EXTRA_PATCHES: nvk-nak-opt-caps
+      NVK_EXTRA_PATCHES: nvk-nak-opt-caps nvk-nak-sparse-liveness nvk-nak-to-cssa-opt
       NVK_JOBS: "4"
 
     steps:
@@ -25,7 +25,7 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          brew update
+          export HOMEBREW_NO_AUTO_UPDATE=1
           brew install meson ninja pkg-config glslang llvm spirv-llvm-translator cbindgen
           python3 -m venv "$RUNNER_TEMP/pyvenv"
           "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet mako pyyaml packaging
